@@ -63,10 +63,28 @@ WRAPPER_FLAGS = {
         {"-u", "--unset", "-C", "--chdir"},
     ),
     "sudo": (
-        {"-n", "-E", "-H", "-S", "-b", "-k", "-K", "--non-interactive", "--preserve-env"},
         {
-            "-u", "-g", "-h", "-p", "-C", "--user", "--group", "--host",
-            "--prompt", "--close-from",
+            "-n",
+            "-E",
+            "-H",
+            "-S",
+            "-b",
+            "-k",
+            "-K",
+            "--non-interactive",
+            "--preserve-env",
+        },
+        {
+            "-u",
+            "-g",
+            "-h",
+            "-p",
+            "-C",
+            "--user",
+            "--group",
+            "--host",
+            "--prompt",
+            "--close-from",
         },
     ),
     "time": ({"-p"}, set()),
@@ -228,9 +246,7 @@ def unwrap_command(command):
                 i += 2
             elif any(
                 flag.startswith(name + "=") for name in values if name.startswith("--")
-            ):
-                i += 1
-            elif any(flag.startswith(name) for name in values if len(name) == 2):
+            ) or any(flag.startswith(name) for name in values if len(name) == 2):
                 i += 1
             else:
                 block(f"unsupported {wrapper} option {flag!r} cannot be inspected.")
