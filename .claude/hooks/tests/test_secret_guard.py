@@ -9,6 +9,7 @@ Python 3.9+.
 
 import os
 import unittest
+from unittest import mock
 
 from hooktest import load_hook, run_entrypoint, run_hook
 from test_block_destructive import ALLOW, BLOCK, CHAINED, HOOK, WRAPPED
@@ -107,6 +108,18 @@ class KubectlSecretsTest(SecretGuardTestCase):
 
     def test_namespace_named_secrets_is_not_a_resource(self):
         self.assertAllowed("kubectl -n secrets get pods")
+
+    def test_resources_after_option_terminator_are_checked(self):
+        for cmd in (
+            "kubectl get -o yaml -- secrets",
+            "kubectl describe -- secret/x",
+            "kubectl edit -- secrets",
+            "kubectl create -- secret generic x",
+            "kubectl get all -o yaml -- all",
+        ):
+            with self.subTest(cmd=cmd):
+                self.assertBlocked(cmd)
+        self.assertAllowed("kubectl get -o yaml -- pods")
 
     def test_get_raw_secrets_path_blocked(self):
         for cmd in (
@@ -251,6 +264,26 @@ class SecretPathTest(SecretGuardTestCase):
         home = os.path.expanduser("~")
         self.assertBlocked(f"cat {home}/.config/sops/age/keys.txt")
         self.assertBlocked(f"cat {home}/.config/lakehouse/etcd/encryption-config.yaml")
+
+    def test_normalized_protected_directories_blocked(self):
+        for cmd in (
+            "cat ~/.config/./sops/age/keys.txt",
+            "cat ~/.config//lakehouse/etcd/encryption-config.yaml",
+            "cat ~/.minikube/./files/var/lib/minikube/certs/x",
+            "cat ~/.minikube//files/var/lib/minikube/certs/x",
+        ):
+            with self.subTest(cmd=cmd):
+                self.assertBlocked(cmd)
+
+    def test_configured_minikube_home_files_blocked(self):
+        with mock.patch.dict(os.environ, {"MINIKUBE_HOME": "/tmp/lh-hook-minikube"}):
+            self.assertBlocked(
+                "cat /tmp/lh-hook-minikube/files/var/lib/minikube/certs/"
+                "encryption-config.yaml"
+            )
+            self.assertBlocked("cat /tmp/lh-hook-minikube/./files/x")
+            self.assertBlocked("cat /tmp/lh-hook-minikube/files")
+            self.assertAllowed("cat /tmp/lh-hook-minikube/files-other/x")
 
     def test_redirections_blocked(self):
         for cmd in (

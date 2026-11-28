@@ -260,6 +260,8 @@ def check_kubectl_secrets(args, ctx, depth):
     if not verbs:
         return
     verb, resources = pos[verbs[0]], pos[verbs[0] + 1 :]
+    if verb != "exec":
+        resources += tail
     if verb in KUBECTL_READ_VERBS and any(names_secret(r) for r in resources):
         block(
             f"`kubectl {verb}` on Secrets is not allowed, with or without -o, "
@@ -349,6 +351,7 @@ def secret_path_reason(token):
     token = REDIRECTION.sub("", token).strip("\"'`")
     for piece in [token] + re.split(r"[=:,]", token):
         path = expand_home(piece.strip("\"'`"))
+        normalized = os.path.normpath(path)
         parts = [c for c in path.split("/") if c]
         if any(c.startswith(".env") for c in parts):
             return f"{piece!r} names a .env* file"
@@ -356,9 +359,19 @@ def secret_path_reason(token):
         globs = [f for f in ENV_FILE_SAMPLES if fnmatch.fnmatchcase(f, last)]
         if last.startswith(".") and globs:
             return f"{piece!r} is a glob that matches .env* files"
-        if SECRET_DIR.search(path) or SECRET_DIR.search(piece):
+        if any(SECRET_DIR.search(p) for p in (path, piece, normalized)):
             return f"{piece!r} is under ~/.config/sops/ or ~/.config/lakehouse/"
-        if MINIKUBE_FILES.search(path) or MINIKUBE_FILES.search(piece):
+        minikube_home = os.environ.get("MINIKUBE_HOME")
+        files_dir = (
+            os.path.normpath(os.path.join(expand_home(minikube_home), "files"))
+            if minikube_home
+            else None
+        )
+        if (
+            any(MINIKUBE_FILES.search(p) for p in (path, piece, normalized))
+            or files_dir
+            and (normalized == files_dir or normalized.startswith(files_dir + os.sep))
+        ):
             return f"{piece!r} is under ~/.minikube/files/ (etcd encryption config)"
     return None
 
