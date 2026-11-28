@@ -54,8 +54,26 @@ import subprocess
 import sys
 
 HOOK = ".claude/hooks/block_destructive.py"
-PUNCTUATION = ";&|\n()"
+PUNCTUATION = ";&|\n()<>"
+SEPARATORS = ";&|\n()"
 WRAPPERS = {"sudo", "env", "time", "command", "exec", "nohup"}
+WRAPPER_FLAGS = {
+    "env": (
+        {"-i", "-0", "--ignore-environment", "--null"},
+        {"-u", "--unset", "-C", "--chdir"},
+    ),
+    "sudo": (
+        {"-n", "-E", "-H", "-S", "-b", "-k", "-K", "--non-interactive", "--preserve-env"},
+        {
+            "-u", "-g", "-h", "-p", "-C", "--user", "--group", "--host",
+            "--prompt", "--close-from",
+        },
+    ),
+    "time": ({"-p"}, set()),
+    "command": ({"-p", "-v", "-V"}, set()),
+    "exec": ({"-c", "-l"}, {"-a"}),
+    "nohup": (set(), set()),
+}
 ENV_ASSIGNMENT = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
 HELM_UNINSTALL = {"uninstall", "delete", "del", "un"}
 HELM_NAMESPACE = re.compile(r"lh-[a-z]+")
@@ -121,14 +139,113 @@ def tokenize(command):
         # Fall back to splitting on separators and whitespace, so a chained command
         # is still checked part by part.
         warn(f"could not parse the command as shell ({exc}); using a plain split")
-        return re.findall(r"[;&|\n()]+|[^\s;&|()]+", command)
+        return re.findall(r"[;&|\n()<>]+|[^\s;&|()<>]+", command)
+
+
+def backtick_end(command, start):
+    i = start
+    while i < len(command):
+        if command[i] == "\\":
+            i += 2
+        elif command[i] == "`":
+            return i
+        else:
+            i += 1
+    block("an executable substitution cannot be inspected.")
+
+
+def substitution_end(command, start):
+    """Find the closing parenthesis of a $() command, respecting its own quotes."""
+    depth, quote, i = 1, None, start
+    while i < len(command):
+        ch = command[i]
+        if ch == "\\" and quote != "'":
+            i += 2
+            continue
+        if ch == quote:
+            quote = None
+        elif quote is None and ch in "'\"":
+            quote = ch
+        elif quote != "'":
+            if ch == "`":
+                i = backtick_end(command, i + 1)
+            elif command.startswith("$(", i):
+                i = substitution_end(command, i + 2)
+            elif quote is None and ch == "(":
+                depth += 1
+            elif quote is None and ch == ")":
+                depth -= 1
+                if depth == 0:
+                    return i
+        i += 1
+    block("an executable substitution cannot be inspected.")
+
+
+def check_substitutions(command, ctx, depth):
+    """Inspect executable substitutions without interpreting single-quoted text."""
+    quote, i = None, 0
+    while i < len(command):
+        ch = command[i]
+        if ch == "\\" and quote != "'":
+            i += 2
+            continue
+        if ch == quote:
+            quote = None
+        elif quote is None and ch in "'\"":
+            quote = ch
+        elif quote != "'":
+            if command.startswith("$(", i):
+                end = substitution_end(command, i + 2)
+                check_line(command[i + 2 : end], ctx, depth + 1)
+                i = end
+            elif ch == "`":
+                end = backtick_end(command, i + 1)
+                check_line(command[i + 1 : end], ctx, depth + 1)
+                i = end
+        i += 1
+
+
+def unwrap_command(command):
+    """Skip assignments and supported wrapper options before finding the executable."""
+    c = command
+    while c:
+        if ENV_ASSIGNMENT.match(c[0]):
+            c = c[1:]
+            continue
+        wrapper = os.path.basename(c[0])
+        if wrapper not in WRAPPERS:
+            break
+        switches, values = WRAPPER_FLAGS[wrapper]
+        i = 1
+        while i < len(c) and c[i].startswith("-") and c[i] != "-":
+            flag = c[i]
+            if flag == "--":
+                i += 1
+                break
+            if flag in switches:
+                i += 1
+            elif flag in values:
+                i += 2
+            elif any(
+                flag.startswith(name + "=") for name in values if name.startswith("--")
+            ):
+                i += 1
+            elif any(flag.startswith(name) for name in values if len(name) == 2):
+                i += 1
+            else:
+                block(f"unsupported {wrapper} option {flag!r} cannot be inspected.")
+        if i > len(c):
+            block(f"missing value for a {wrapper} option.")
+        check_secret_paths(wrapper, c[1:i])
+        c = c[i:]
+    return c
 
 
 def split_commands(command):
     """Split a shell line into simple commands, given as token lists."""
     cmds, cur = [], []
     for tok in tokenize(command):
-        if set(tok) <= set(PUNCTUATION):
+        if set(tok) <= set(SEPARATORS):
             if cur:
                 cmds.append(cur)
             cur = []
@@ -136,14 +253,7 @@ def split_commands(command):
             cur.append(tok)
     if cur:
         cmds.append(cur)
-    # Strip leading env assignments and wrappers like sudo/env/time/command.
-    cleaned = []
-    for c in cmds:
-        while c and (ENV_ASSIGNMENT.match(c[0]) or c[0] in WRAPPERS):
-            c = c[1:]
-        if c:
-            cleaned.append(c)
-    return cleaned
+    return [unwrapped for c in cmds if (unwrapped := unwrap_command(c))]
 
 
 def flag_values(args, *names):
@@ -515,6 +625,7 @@ class Context:
 def check_line(command, ctx, depth=0):
     if depth > MAX_DEPTH:
         block("the command nests shells too deeply to check.")
+    check_substitutions(command, ctx, depth)
     for c in split_commands(command):
         check_simple(c, ctx, depth)
 

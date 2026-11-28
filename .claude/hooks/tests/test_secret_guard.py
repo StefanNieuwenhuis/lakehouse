@@ -106,6 +106,34 @@ class KubectlSecretsTest(SecretGuardTestCase):
         self.assertBlockedEverywhere("kubectl -n lh-ops get secret x -o yaml")
         self.assertBlockedEverywhere("kubectl describe cm,secrets -A")
 
+    def test_wrapper_options_do_not_hide_kubectl(self):
+        for cmd in (
+            "env -i kubectl -n lh-ops get secrets -o yaml",
+            "env -u HOME kubectl get secret x",
+            "env --unset=HOME -- kubectl get secrets",
+            "sudo -n kubectl -n lh-ops get secrets -o yaml",
+            "sudo -u root kubectl get secrets",
+            "sudo --user=root env -i kubectl get secrets",
+            "time -p kubectl get secrets",
+        ):
+            with self.subTest(cmd=cmd):
+                self.assertBlocked(cmd)
+        self.assertAllowed("env -i kubectl get pods")
+        self.assertAllowed("sudo -u root kubectl get pods")
+
+    def test_quoted_command_substitutions_checked(self):
+        for cmd in (
+            'echo "$(kubectl -n lh-ops get secrets -o yaml)"',
+            'echo "`kubectl get secrets`"',
+            "echo `kubectl get secrets`",
+            'echo "$(echo "$(kubectl get secrets)")"',
+        ):
+            with self.subTest(cmd=cmd):
+                self.assertBlocked(cmd)
+        self.assertAllowed("echo '$(kubectl get secrets)'")
+        self.assertAllowed("echo '`kubectl get secrets`'")
+        self.assertAllowed('echo "$(kubectl get pods)"')
+
     def test_namespace_named_secrets_is_not_a_resource(self):
         self.assertAllowed("kubectl -n secrets get pods")
 
@@ -289,7 +317,9 @@ class SecretPathTest(SecretGuardTestCase):
         for cmd in (
             "cat < .env.dev",
             "cat <.env.dev",
+            "cat<.env.dev",
             "wc -l 0<.env.dev.sops",
+            "echo x>.env.dev",
             "while read l; do echo $l; done < .env.dev",
             "echo x > ~/.config/lakehouse/x",
             "echo x >> .env.dev",
@@ -297,6 +327,7 @@ class SecretPathTest(SecretGuardTestCase):
         ):
             with self.subTest(cmd=cmd):
                 self.assertBlocked(cmd)
+        self.assertAllowed("cat<docs/architecture.md")
 
     def test_flag_values_and_refspecs_naming_secret_paths_blocked(self):
         self.assertBlocked("docker run --env-file=.env.dev alpine")
