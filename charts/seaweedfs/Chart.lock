@@ -1,0 +1,6 @@
+dependencies:
+- name: seaweedfs
+  repository: oci://ghcr.io/seaweedfs
+  version: 4.55.0
+digest: sha256:7fe7fcf11365b4d6cd99fae22f0d3640ac254ebdcb9979697854b0904bfe1839
+generated: "2026-11-29T14:16:15.067696+01:00"
