@@ -1,7 +1,7 @@
 # mk/lint.mk - owner: test-engineer (ADR-0006).
 # Targets: lint, test, test-fixtures, check-conventions (check-title,
-# check-branch), node-deps, check-lychee, check-jq (secrets-scan arrives
-# with #16).
+# check-branch), node-deps, check-lychee, check-jq, secrets-scan
+# (check-gitleaks, install-gitleaks).
 #
 # Every Python tool runs through `uv run --locked`, with the exact versions
 # pinned in pyproject.toml and uv.lock (ADR-0003), so CI and local runs match.
@@ -14,7 +14,8 @@ UV_RUN := $(UV) run --locked
 .PHONY: lint test check-uv lint-yaml lint-python lint-sql lint-shell test-python \
         lint-markdown lint-links lint-links-external check-lychee \
         check-jq check-conventions node-deps lint-workflows \
-        check-title check-branch check-link-file test-fixtures lint-lockfile check-lockfile
+        check-title check-branch check-link-file test-fixtures lint-lockfile check-lockfile \
+        secrets-scan check-gitleaks install-gitleaks
 
 check-uv:
 	@command -v $(UV) >/dev/null 2>&1 || { \
@@ -120,6 +121,87 @@ check-lychee:
 # they use this jq, never the runner image's.
 check-jq:
 	@p="$$($(ENSURE_TOOL) jq)" && echo "==> jq $(JQ_VERSION): $$p"
+
+# --- Secret scanning: gitleaks (ADR-0005, #16) -------------------------------
+# make secrets-scan runs the pinned gitleaks with the repo's .gitleaks.toml
+# (default rules; allowlist only for tests/fixtures/) over:
+#   1. the commits between the merge base with $(SECRETS_SCAN_BASE) and HEAD,
+#      the PR diff. On main itself the range is empty, and this part is skipped;
+#   2. the working tree: every modified or untracked (not ignored) file,
+#      copied with its repo path into a temporary directory and scanned there.
+# Findings are printed with --redact, so a secret value never reaches a log.
+#
+# Not part of `lint`: gitleaks is a Go binary, not in uv.lock, and `lint` (run
+# by the Stop hook) must not need it installed. CI runs secrets-scan in its own
+# job on pull requests, with full fetch depth so the merge base exists.
+#
+# check-gitleaks fails with a clear message if gitleaks is missing or is not
+# exactly $(GITLEAKS_VERSION). It uses $(TOOLS_DIR)/gitleaks if present, else
+# gitleaks on PATH. install-gitleaks downloads the pinned release into
+# $(TOOLS_DIR) and checks it against the SHA-256 below, copied from the
+# release's own gitleaks_<version>_checksums.txt asset.
+GITLEAKS_VERSION := 8.30.1
+GITLEAKS_SHA256_linux_amd64  := 551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb
+GITLEAKS_SHA256_linux_arm64  := e4a487ee7ccd7d3a7f7ec08657610aa3606637dab924210b3aee62570fb4b080
+GITLEAKS_SHA256_darwin_amd64 := dfe101a4db2255fc85120ac7f3d25e4342c3c20cf749f2c20a18081af1952709
+GITLEAKS_SHA256_darwin_arm64 := b40ab0ae55c505963e365f271a8d3846efbc170aa17f2607f13df610a9aeb6a5
+GITLEAKS_SHA256  = $(GITLEAKS_SHA256_$(TOOLS_OS)_$(TOOLS_ARCH))
+# Release assets say x64 where TOOLS_ARCH says amd64.
+GITLEAKS_URL     = https://github.com/gitleaks/gitleaks/releases/download/v$(GITLEAKS_VERSION)/gitleaks_$(GITLEAKS_VERSION)_$(TOOLS_OS)_$(patsubst amd64,x64,$(TOOLS_ARCH)).tar.gz
+GITLEAKS     ?= $(if $(wildcard $(TOOLS_DIR)/gitleaks),$(TOOLS_DIR)/gitleaks,gitleaks)
+GITLEAKS_FLAGS := --config "$(CURDIR)/.gitleaks.toml" --redact --verbose --no-banner --no-color
+SECRETS_SCAN_BASE ?= origin/main
+
+check-gitleaks:
+	@command -v "$(GITLEAKS)" >/dev/null 2>&1 || { \
+	  echo "ERROR: gitleaks not found. gitleaks $(GITLEAKS_VERSION) is required (GITLEAKS_VERSION in mk/lint.mk). Run 'make install-gitleaks' or install gitleaks $(GITLEAKS_VERSION)." >&2; \
+	  exit 1; }
+	@have="$$("$(GITLEAKS)" version 2>/dev/null | head -n1 | sed 's/^v//')"; \
+	if [ "$$have" != "$(GITLEAKS_VERSION)" ]; then \
+	  echo "ERROR: gitleaks $(GITLEAKS_VERSION) is required (GITLEAKS_VERSION in mk/lint.mk), found: $${have:-unknown version} at $$(command -v "$(GITLEAKS)"). Run 'make install-gitleaks' or install gitleaks $(GITLEAKS_VERSION)." >&2; \
+	  exit 1; fi; \
+	echo "==> gitleaks $(GITLEAKS_VERSION): $$(command -v "$(GITLEAKS)")"
+
+install-gitleaks:
+	@if [ -z "$(GITLEAKS_SHA256)" ]; then \
+	  echo "ERROR: no pinned gitleaks SHA-256 for $(TOOLS_OS)/$(TOOLS_ARCH) in mk/lint.mk; install gitleaks $(GITLEAKS_VERSION) by hand." >&2; exit 1; fi
+	@echo "==> fetching gitleaks $(GITLEAKS_VERSION) into $(TOOLS_DIR): $(GITLEAKS_URL)"
+	@set -e; tmp="$$(mktemp -d)"; trap 'rm -rf -- "$${tmp:?}"' EXIT; \
+	curl -fsSL --retry 3 -o "$$tmp/gitleaks.tar.gz" "$(GITLEAKS_URL)"; \
+	if command -v sha256sum >/dev/null 2>&1; then got="$$(sha256sum "$$tmp/gitleaks.tar.gz" | cut -d' ' -f1)"; \
+	else got="$$(shasum -a 256 "$$tmp/gitleaks.tar.gz" | cut -d' ' -f1)"; fi; \
+	if [ "$$got" != "$(GITLEAKS_SHA256)" ]; then \
+	  echo "ERROR: gitleaks $(GITLEAKS_VERSION) checksum mismatch for $(GITLEAKS_URL): expected $(GITLEAKS_SHA256), got $$got." >&2; exit 1; fi; \
+	tar -xzf "$$tmp/gitleaks.tar.gz" -C "$$tmp" gitleaks; \
+	mkdir -p "$(TOOLS_DIR)"; install -m 0755 "$$tmp/gitleaks" "$(TOOLS_DIR)/gitleaks"; \
+	echo "==> gitleaks $(GITLEAKS_VERSION) installed at $(TOOLS_DIR)/gitleaks (sha256 verified)"
+	@$(MAKE) --no-print-directory check-gitleaks GITLEAKS="$(TOOLS_DIR)/gitleaks"
+
+secrets-scan: check-gitleaks
+	@set -e; rc=0; \
+	base="$$(git merge-base "$(SECRETS_SCAN_BASE)" HEAD 2>/dev/null)" || { \
+	  echo "ERROR: no merge base between $(SECRETS_SCAN_BASE) and HEAD. Fetch full history (CI: fetch-depth: 0) or set SECRETS_SCAN_BASE." >&2; exit 1; }; \
+	if [ "$$base" = "$$(git rev-parse HEAD)" ]; then \
+	  echo "==> gitleaks git: no commits between the merge base with $(SECRETS_SCAN_BASE) and HEAD, skipped"; \
+	else \
+	  echo "==> gitleaks git: commits $$base..HEAD (merge base with $(SECRETS_SCAN_BASE))"; \
+	  "$(GITLEAKS)" git $(GITLEAKS_FLAGS) --log-opts="$$base..HEAD" . || { \
+	    echo "ERROR: secrets-scan: gitleaks found a leak in the commits $$base..HEAD (see the findings above). Remove it and rewrite those commits; rotate the credential if it is real." >&2; rc=1; }; \
+	fi; \
+	files="$$( { git -c core.quotePath=false diff --name-only HEAD; git -c core.quotePath=false ls-files --others --exclude-standard; } | sort -u)"; \
+	if [ -z "$$files" ]; then \
+	  echo "==> gitleaks dir: no modified or untracked files in the working tree, skipped"; \
+	else \
+	  echo "==> gitleaks dir: $$(echo "$$files" | wc -l | tr -d ' ') modified or untracked file(s) in the working tree"; \
+	  tmp="$$(mktemp -d)"; trap 'rm -rf -- "$${tmp:?}"' EXIT; \
+	  echo "$$files" | while IFS= read -r f; do \
+	    if [ -f "$$f" ]; then mkdir -p "$$tmp/$$(dirname "$$f")"; cp -P "$$f" "$$tmp/$$f"; fi; \
+	  done; \
+	  (cd "$$tmp" && "$(GITLEAKS)" dir $(GITLEAKS_FLAGS) .) || { \
+	    echo "ERROR: secrets-scan: gitleaks found a leak in the working tree (see the findings above). Remove it before committing." >&2; rc=1; }; \
+	fi; \
+	if [ $$rc -ne 0 ]; then echo "secrets-scan: FAILED (config: .gitleaks.toml, ADR-0005)" >&2; exit 1; fi; \
+	echo "==> secrets-scan: no leaks found"
 
 # --- Naming conventions (ADR-0007) -------------------------------------------
 # Validates a PR title and a branch name against docs/conventions.yaml, with

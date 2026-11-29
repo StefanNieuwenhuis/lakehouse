@@ -1,0 +1,15 @@
+# gitleaks config for `make secrets-scan` (mk/lint.mk, ADR-0005, #16).
+# Owner: test-engineer.
+#
+# Uses gitleaks' built-in default rules unchanged, and adds one allowlist:
+# files under tests/fixtures/, which may hold fake credentials on purpose.
+# The allowlist covers only paths under tests/fixtures/; do not widen it.
+
+title = "lakehouse"
+
+[extend]
+useDefault = true
+
+[[allowlists]]
+description = "Test fixtures only (ADR-0005)"
+paths = ['''^tests/fixtures/''']
