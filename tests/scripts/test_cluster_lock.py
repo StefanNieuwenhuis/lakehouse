@@ -343,8 +343,12 @@ def test_deploy_takes_the_lock_and_nested_targets_reuse_it(make_env):
     out = res.stdout
     assert out.index("secrets:") < out.index("deploy: a") < out.index("bootstrap:")
     assert calls.read_text().splitlines() == [
-        f"upgrade --install {r} charts/{r} -n lh-{ns} --wait --timeout 10m"
+        call
         for r, ns in (("a", "ops"), ("b", "storage"), ("c", "catalog"))
+        for call in (
+            f"dependency build --skip-refresh charts/{r}",
+            f"upgrade --install {r} charts/{r} -n lh-{ns} --wait --timeout 10m",
+        )
     ]
     assert not lock_dir(env).exists()
 
@@ -364,7 +368,8 @@ def test_undeploy_uninstalls_in_reverse_order_with_lh_namespace(make_env):
 def test_empty_release_list_is_a_noop(make_env):
     env, calls = make_env
     for target in ("deploy", "undeploy"):
-        res = make(env, target)
+        # Pass the empty list explicitly: the default is no longer empty (#8).
+        res = make(env, target, "DEPLOY_RELEASES=")
         assert res.returncode == 0, res.stderr
         assert f"{target}: no releases in DEPLOY_RELEASES yet" in res.stdout
     assert not calls.exists()

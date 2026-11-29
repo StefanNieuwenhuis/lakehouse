@@ -9,6 +9,9 @@
 #             kubeconform -strict -summary on the rendered output. Kubernetes
 #             schemas and CRD schemas (datreeio CRDs-catalog) both come from
 #             commit-pinned URLs; a resource without a schema is an error.
+#             CustomResourceDefinition documents are the one exception: they
+#             are validated in a separate pass against the non-strict schema
+#             (see crd_kind_schema below, #8).
 #   policy    for every chart and each of its values*.yaml files:
 #             helm dependency build, helm template, then kube-linter with
 #             $KUBE_LINTER_CONFIG (the requests/limits policy) on the output.
@@ -41,6 +44,19 @@ if [ "$mode" = template ]; then
   # instead of the moving master branch.
   k8s_schemas="https://raw.githubusercontent.com/yannh/kubernetes-json-schema/${K8S_SCHEMAS_SHA}/{{.NormalizedKubernetesVersion}}-standalone{{.StrictSuffix}}/{{.ResourceKind}}{{.KindSuffix}}.json"
   crd_schemas="https://raw.githubusercontent.com/datreeio/CRDs-catalog/${CRDS_CATALOG_SHA}/{{.Group}}/{{.ResourceKind}}_{{.ResourceAPIVersion}}.json"
+  # Non-strict fallback for kind CustomResourceDefinition ONLY (#8,
+  # https://github.com/StefanNieuwenhuis/lakehouse/issues/8). yannh/kubernetes-json-schema
+  # ships no customresourcedefinition-apiextensions-v1.json in its -standalone
+  # or -standalone-strict folders (upstream issues yannh/kubernetes-json-schema
+  # #39 and #26); only the non-standalone folder at the same pinned commit has
+  # it. A third -schema-location would apply to every kind, so instead the
+  # rendered output is split: CRD documents go to their own kubeconform pass,
+  # whose only schema location is this one literal file (no {{.ResourceKind}}),
+  # and every other document keeps the strict locations above. Both passes fail
+  # closed: a CRD that lands in the strict pass has no schema and fails, and a
+  # non-CRD document that lands in the CRD pass is checked against the CRD
+  # schema and fails.
+  crd_kind_schema="https://raw.githubusercontent.com/yannh/kubernetes-json-schema/${K8S_SCHEMAS_SHA}/{{.NormalizedKubernetesVersion}}/customresourcedefinition-apiextensions-v1.json"
 else
   kube_linter="$("$here/ensure_tool.sh" kube-linter)"
   : "${KUBE_LINTER_CONFIG:?KUBE_LINTER_CONFIG is not set (run through make)}"
@@ -71,13 +87,40 @@ check_one() {
   "$helm" template ci "$chart" --kube-version "$KUBERNETES_VERSION" ${vargs[@]+"${vargs[@]}"} >"$rendered" || return 1
 
   if [ "$mode" = template ]; then
+    # Split the rendered stream: documents whose top-level kind is
+    # CustomResourceDefinition go to $crds, everything else to $others.
+    local crds="${rendered%.yaml}.crds.yaml" others="${rendered%.yaml}.others.yaml" rc=0
+    awk -v crds="$crds" -v others="$others" '
+      function flush() {
+        if (doc != "") {
+          if (is_crd) { printf "---\n%s", doc >> crds } else { printf "---\n%s", doc >> others }
+        }
+        doc = ""; is_crd = 0
+      }
+      BEGIN { printf "" > crds; printf "" > others }
+      /^---/ { flush(); next }
+      { doc = doc $0 "\n" }
+      /^kind:[[:space:]]*"?CustomResourceDefinition"?[[:space:]]*$/ { is_crd = 1 }
+      END { flush() }
+    ' "$rendered" || return 1
+
     echo "--> kubeconform -strict (Kubernetes $KUBERNETES_VERSION): $label"
     "$kubeconform" -strict -summary \
       -kubernetes-version "$KUBERNETES_VERSION" \
       -schema-location "$k8s_schemas" \
       -schema-location "$crd_schemas" \
       -cache "$KUBECONFORM_CACHE" \
-      "$rendered" || return 1
+      "$others" || rc=1
+    if [ -s "$crds" ]; then
+      echo "--> kubeconform -strict, CustomResourceDefinition only, non-strict schema fallback (#8): $label"
+      "$kubeconform" -strict -summary \
+        -kubernetes-version "$KUBERNETES_VERSION" \
+        -schema-location "$crd_kind_schema" \
+        -cache "$KUBECONFORM_CACHE" \
+        "$crds" || rc=1
+    fi
+    # Both passes always run, so the output reports every invalid document.
+    return "$rc"
   else
     echo "--> kube-linter requests/limits policy: $label"
     "$kube_linter" lint --config "$KUBE_LINTER_CONFIG" "$rendered" || return 1

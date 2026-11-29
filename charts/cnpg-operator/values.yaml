@@ -1,0 +1,48 @@
+---
+# Values for the cloudnative-pg subchart (cnpg/cloudnative-pg 0.29.2).
+# Decisions: ADR-0004 (Postgres via CNPG) and ADR-0006 (namespaces, sizing).
+cloudnative-pg:
+  image:
+    repository: ghcr.io/cloudnative-pg/cloudnative-pg
+    # Pinned by tag and digest (ADR-0003). The chart renders
+    # "<repository>:<tag>", so the digest rides along in the tag. It is also
+    # used for OPERATOR_IMAGE_NAME, the image of the instance bootstrap
+    # init container.
+    tag: "1.30.2@sha256:f96f6be3d81ec93819b443c665c575c609342fca840df90d4d87dae314a5b913"
+    pullPolicy: IfNotPresent
+
+  config:
+    # Namespaced watch instead of the chart's cluster-wide default. With
+    # clusterWide false the chart sets WATCH_NAMESPACE from
+    # config.data.WATCH_NAMESPACE, creates the operator Role and RoleBinding
+    # in lh-ops (its own namespace) and in each watched namespace, suffixes
+    # the webhook configurations and cluster-scoped RBAC with "-lh-ops",
+    # and limits the webhooks to the watched namespaces. Every watched
+    # namespace must exist before install (`make cluster-up` creates it).
+    clusterWide: false
+    data:
+      WATCH_NAMESPACE: lh-storage
+
+  # Webhook: the API server calls Service cnpg-webhook-service port 443 in
+  # lh-ops, which targets container port 9443 (webhook-server). NetworkPolicy
+  # allows for this and for the instance status port (8000) come in #17.
+  webhook:
+    port: 9443
+  service:
+    port: 443
+
+  # Fits the lh-ops quota (requests 1 CPU / 1536Mi, limits 2500m / 2560Mi;
+  # infra/minikube/quotas.yaml). Cap from issue #8: at most 0.5 CPU / 512Mi.
+  resources:
+    requests:
+      cpu: 100m
+      memory: 256Mi
+    limits:
+      cpu: 500m
+      memory: 512Mi
+
+  # No Prometheus Operator in Phase 1.
+  monitoring:
+    podMonitorEnabled: false
+    grafanaDashboard:
+      create: false
