@@ -4,7 +4,7 @@ Date: 2026-11-28
 
 ## Status
 
-Accepted
+Accepted. Amended 2026-11-29 (issue #7): wrapper-chart dependencies come from official OCI registries where available (see Amendment).
 
 ## Context
 
@@ -15,7 +15,7 @@ CLAUDE.md requires every chart and image version to be pinned (never `latest`) a
 ### Charts
 
 - Every component gets an **in-repo wrapper chart** in `charts/<component>/`:
-  - `Chart.yaml` declares exactly one pinned upstream chart as a dependency (exact version, no ranges) from its official repository;
+  - `Chart.yaml` declares exactly one pinned upstream chart as a dependency (exact version, no ranges) from its official repository, preferably its official OCI registry (see Amendment);
   - `values.yaml` holds the shared defaults and `values-dev.yaml` the `dev` overrides;
   - `Chart.lock` is committed. Downloaded dependency archives (`charts/*/charts/*.tgz`) are gitignored and rebuilt with `helm dependency build`.
 - No Bitnami charts or images, directly or as subcharts. Subcharts that pull Bitnami or Bitnami-derived images are disabled.
@@ -23,8 +23,8 @@ CLAUDE.md requires every chart and image version to be pinned (never `latest`) a
 
 | Wrapper chart | Upstream chart | Chart version | App version | Repository |
 |---|---|---|---|---|
-| `charts/seaweedfs` | `seaweedfs/seaweedfs` | 4.55.0 | 4.55 | <https://seaweedfs.github.io/seaweedfs/helm> |
-| `charts/cnpg-operator` | `cnpg/cloudnative-pg` | 0.29.2 | 1.30.2 | <https://cloudnative-pg.github.io/charts> |
+| `charts/seaweedfs` | `seaweedfs/seaweedfs` | 4.55.0 | 4.55 | `oci://ghcr.io/seaweedfs` (amended 2026-11-29; was <https://seaweedfs.github.io/seaweedfs/helm>) |
+| `charts/cnpg-operator` | `cnpg/cloudnative-pg` | 0.29.2 | 1.30.2 | `oci://ghcr.io/cloudnative-pg/charts` (amended 2026-11-29; was <https://cloudnative-pg.github.io/charts>) |
 | `charts/postgres` | none (in-repo templates for the CNPG `Cluster` and `Database` resources) | n/a | Postgres 17 (ADR-0004) | n/a |
 | `charts/lakekeeper` | `lakekeeper/lakekeeper` | 0.15.0 | 0.15.1 | <https://lakekeeper.github.io/lakekeeper-charts> |
 
@@ -71,3 +71,33 @@ Verified 2026-11-28, all multi-arch with linux/amd64 and linux/arm64:
 - **Tags without digests.** Rejected: tags can be re-pushed. Digests are cheap to record.
 - **`kubeconform -ignore-missing-schemas`.** Rejected: CNPG `Cluster` and `Database` resources would go unvalidated.
 - **chart-testing (`ct lint`).** Deferred: `helm lint`, `helm template` and kubeconform cover Phase 1.
+
+## Amendment (2026-11-29, issue #7): chart dependencies from OCI registries
+
+Raised by the PR #43 reviewer (reviews 1-3): the table above listed HTTP repositories, but the wrapper charts pull their dependencies from OCI registries.
+
+### OCI sourcing: context
+
+With a clean Helm config, as in CI, an HTTP-repo dependency fails `helm dependency build` with `no repository definition ... Please add the missing repos via 'helm repo add'`. Every `make` target and CI job would need a `helm repo add` step. OCI dependencies need no repository registration. SeaweedFS and CloudNativePG both publish the same charts to ghcr.io as official OCI artifacts. For seaweedfs 4.55.0, the OCI package unpacks to exactly the same files as the HTTP tgz (`diff -r` is empty), and the HTTP tgz sha256 matches the one recorded in spike #3.
+
+### OCI sourcing: decision
+
+- Prefer the upstream's official OCI registry when it publishes one. Use an HTTP repository only when no OCI artifact exists. In that case, the `make` target that builds dependencies must run `helm repo add` itself.
+- Charts sourced from OCI (manifest digests printed by `helm dependency build` / `make deploy` and `make lint` on 2026-11-29):
+
+| Wrapper chart | Dependency | Repository | OCI artifact | OCI manifest digest | `Chart.lock` digest |
+|---|---|---|---|---|---|
+| `charts/seaweedfs` | `seaweedfs` 4.55.0 | `oci://ghcr.io/seaweedfs` | `ghcr.io/seaweedfs/seaweedfs:4.55.0` | `sha256:2e12715c9a13ab6f74b9629de3a682bb8ca1c7dc20604546f56e79c07ca3dbd0` | `sha256:7fe7fcf11365b4d6cd99fae22f0d3640ac254ebdcb9979697854b0904bfe1839` |
+| `charts/cnpg-operator` | `cloudnative-pg` 0.29.2 | `oci://ghcr.io/cloudnative-pg/charts` | `ghcr.io/cloudnative-pg/charts/cloudnative-pg:0.29.2` | `sha256:3bfb3670ccb80c7f2e6bef3189c1599ad4b6d6f0a52fb745f986ac5b511d2fc0` | `sha256:c52050c47535003c38a4d5809562108d04b1c6ed077ed100d4d281a6c45f443a` |
+
+- `charts/postgres` has no upstream dependency. The Lakekeeper source is chosen under this rule in its own issue.
+- Pinning:
+  - `Chart.yaml` pins the exact chart version, with no ranges.
+  - `Chart.lock` is committed. Its `digest:` is a hash of the resolved dependency list, not of the chart content.
+  - The OCI manifest digests are recorded here for audit and manual re-verification only. Helm's dependency resolution does **not** enforce them: a re-pushed tag would not be detected by `helm dependency build`.
+  - Images stay pinned by tag plus index digest in the values files, as before.
+
+### OCI sourcing: consequences
+
+- `make` targets and CI build dependencies without `helm repo add` for OCI-sourced charts.
+- Chart content integrity rests on the version tag plus manual digest checks, not on Helm enforcement. A chart bump records the new OCI manifest digest in this amendment.
