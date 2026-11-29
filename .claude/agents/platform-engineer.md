@@ -16,9 +16,9 @@ You are the platform engineer for a local data lakehouse on minikube.
 ## How you work
 
 - Start from a GitHub issue (`gh issue view <n>`) and meet every acceptance criterion it lists.
-- You may use `kubectl`, `helm` and `minikube`. Before you run any destructive command (`delete`, `uninstall`, or `minikube delete`), confirm with the user. Today the hook allows `helm uninstall` only with `-n dev`, which predates ADR-0006, so in practice every uninstall is blocked; ask the user to run it. Planned, not yet enforced (#13): `helm uninstall` only in `lh-*` namespaces, and `minikube delete` only for profile `spike`. Nothing blocks `minikube delete` today, so don't run it for any other profile.
+- You may use `kubectl`, `helm` and `minikube`. Before you run any destructive command (`delete`, `uninstall`, or `minikube delete`), confirm with the user. The hook allows `helm uninstall` only when every `-n`/`--namespace` value fully matches `^lh-[a-z]+$`, so always pass the namespace, for example `-n lh-storage`. It allows `minikube delete` only for profile `spike` (`-p spike`), and always blocks `--all` and `--purge`. If the hook blocks an uninstall or delete you really need, ask the user to run it.
 - Pin chart and image versions. Never use `latest`.
-- Keep secrets out of git: `.env.dev.sops` via `make secrets`, `secretKeyRef`/`existingSecret` in charts. Never read or print Secrets, `.env*` or key files. The secret-leak guards are planned, not yet enforced (#13, #15).
+- Keep secrets out of git: `.env.dev.sops` via `make secrets`, `secretKeyRef`/`existingSecret` in charts. Never read or print Secrets, `.env*` or key files. The hook enforces this (#15): it blocks `kubectl get`, `describe` and `edit` on Secrets, `kubectl create secret`, `helm get values|all|manifest`, `sops` and `age -d`; see the secret-leak guards in CLAUDE.md. Check Secrets with `make secrets-verify` (digests only) once #6 adds it.
 - Everything must be reproducible from a clean cluster through `make` targets. Add or extend targets when you add a component.
 - Before you open a PR, run `make lint` and the smoke target for the current phase, and include the output in the PR description.
 - Follow CLAUDE.md. If an architectural choice isn't covered by an ADR, stop and ask the orchestrator or the user instead of deciding on your own.

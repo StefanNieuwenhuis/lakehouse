@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""PreToolUse hook for Bash: block destructive commands.
+"""PreToolUse hook for Bash: block destructive and secret-leaking commands.
 
-It blocks these commands (exit 2, with the reason sent back to Claude on stderr):
+It blocks these destructive commands (exit 2, with the reason on stderr):
   - kubectl delete ns/namespace/namespaces
   - helm uninstall/delete/del/un, unless every namespace flag (-n, -n=, --namespace,
     --namespace=) fully matches ^lh-[a-z]+$ (ADR-0006); a missing namespace is blocked
@@ -11,9 +11,33 @@ It blocks these commands (exit 2, with the reason sent back to Claude on stderr)
     while on main)
   - rm with both -r and -f on a path outside the repo, or on the repo root itself
 
+It also blocks commands that would print credentials into the transcript (issue #15,
+ADR-0005). This is the primary guard; `permissions.deny` in .claude/settings.json is
+only a prefix-match backstop:
+  - kubectl get/describe/edit of secrets in any form (secret, secrets, secret/x,
+    secrets/x, lists such as cm,secrets), with flags in any order; `kubectl get
+    secrets` without -o too, so agents use `make secrets-verify` instead
+  - kubectl get --raw paths containing /secrets, and kubectl create secret
+  - kubectl get all with -o/--output yaml, json, jsonpath*, go-template* or
+    custom-columns*
+  - kubectl exec ... -- env or printenv, or any argument naming /proc/ and environ;
+    the command after `--` is checked by every rule here as well
+  - helm get values, helm get all and helm get manifest
+  - any argument or redirection naming a .env* file, a path under ~/.config/sops/
+    or ~/.config/lakehouse/, or minikube's host-side copy under ~/.minikube/files/
+    (the etcd encryption config), with ~ and $HOME expanded. Exceptions: ls, test,
+    [, stat and git check-ignore
+  - sops, except `sops --version` and `sops --help`
+  - age -d and age --decrypt
+
+`make` targets are not inspected, by design: `make secrets` is the one decryption
+path and the hook only sees `make secrets`. The path rule is deliberately strict: a
+heredoc or quoted message that names a .env* file or ~/.config/lakehouse/ is blocked
+too, so write such text to a file and pass it with -F or --body-file.
+
 The rules apply to every simple command in a chained line (&&, ||, ;, |, &, newline,
 parentheses), after stripping leading VAR=value assignments and wrappers such as
-env and sudo.
+env and sudo. The script of `sh -c`, `bash -c` and `eval` is checked the same way.
 
 This hook fails closed: any internal error, malformed or empty input included, prints
 a short message on stderr and exits 2, so the command is blocked.
@@ -21,6 +45,7 @@ a short message on stderr and exits 2, so the command is blocked.
 Runtime: the system python3 (3.9 on macOS), standard library only.
 """
 
+import fnmatch
 import json
 import os
 import re
@@ -29,12 +54,83 @@ import subprocess
 import sys
 
 HOOK = ".claude/hooks/block_destructive.py"
-PUNCTUATION = ";&|\n()"
+PUNCTUATION = ";&|\n()<>"
+SEPARATORS = ";&|\n()"
 WRAPPERS = {"sudo", "env", "time", "command", "exec", "nohup"}
+WRAPPER_FLAGS = {
+    "env": (
+        {"-i", "-0", "--ignore-environment", "--null"},
+        {"-u", "--unset", "-C", "--chdir"},
+    ),
+    "sudo": (
+        {
+            "-n",
+            "-E",
+            "-H",
+            "-S",
+            "-b",
+            "-k",
+            "-K",
+            "--non-interactive",
+            "--preserve-env",
+        },
+        {
+            "-u",
+            "-g",
+            "-h",
+            "-p",
+            "-C",
+            "--user",
+            "--group",
+            "--host",
+            "--prompt",
+            "--close-from",
+        },
+    ),
+    "time": ({"-p"}, set()),
+    "command": ({"-p", "-v", "-V"}, set()),
+    "exec": ({"-c", "-l"}, {"-a"}),
+    "nohup": (set(), set()),
+}
 ENV_ASSIGNMENT = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
 HELM_UNINSTALL = {"uninstall", "delete", "del", "un"}
 HELM_NAMESPACE = re.compile(r"lh-[a-z]+")
 MINIKUBE_DELETABLE_PROFILES = {"spike"}
+SHELLS = {"sh", "bash", "zsh", "dash", "ksh"}
+MAX_DEPTH = 5
+
+# Secret-leak rules (issue #15).
+SECRET_KINDS = {"secret", "secrets"}
+KUBECTL_VERBS = {"get", "describe", "edit", "create", "exec"}
+KUBECTL_READ_VERBS = {"get", "describe", "edit"}
+# Flags that take a value, so the value is not taken for a verb or resource.
+KUBECTL_VALUE_FLAGS = {
+    "-n", "--namespace", "--context", "--kubeconfig", "--cluster", "--user",
+    "-s", "--server", "--token", "--as", "--as-group", "--as-uid",
+    "--request-timeout", "-o", "--output", "-l", "--selector", "-c", "--container",
+    "-f", "--filename", "--field-selector", "--sort-by", "--template", "--raw",
+    "-L", "--label-columns", "--chunk-size", "--cache-dir", "--certificate-authority",
+    "--client-certificate", "--client-key", "--tls-server-name", "-v", "--v",
+    "--subresource",
+}  # fmt: skip
+KUBECTL_DUMP_OUTPUT = re.compile(r"(yaml|json|go-template|custom-columns)")
+ENV_DUMPERS = {"env", "printenv"}
+HELM_VALUE_FLAGS = {
+    "-n", "--namespace", "--kube-context", "--kubeconfig", "--kube-apiserver",
+    "--kube-token", "--kube-as-user", "--kube-as-group", "--kube-ca-file",
+    "--registry-config", "--repository-cache", "--repository-config",
+    "--burst-limit", "--qps", "--revision", "-o", "--output", "--template",
+}  # fmt: skip
+HELM_GET_SECRET = {"values", "all", "manifest"}
+PATH_EXEMPT = {"ls", "test", "[", "stat"}
+SECRET_DIR = re.compile(r"(^|/)\.config/(sops|lakehouse)(/|$)")
+MINIKUBE_FILES = re.compile(
+    r"(^|/)\.minikube/files(/|$)|^\$\{?MINIKUBE_HOME\}?/files(/|$)"
+)
+REDIRECTION = re.compile(r"^[0-9&]*[<>]+[&|]?")
+ENV_FILE_SAMPLES = (".env", ".env.dev", ".env.dev.sops")
+SOPS_ALLOWED = {"--version", "--help"}
+USE_SECRETS_VERIFY = "Check Secrets with `make secrets-verify` (digests only)."
 
 
 class Blocked(Exception):
@@ -61,14 +157,111 @@ def tokenize(command):
         # Fall back to splitting on separators and whitespace, so a chained command
         # is still checked part by part.
         warn(f"could not parse the command as shell ({exc}); using a plain split")
-        return re.findall(r"[;&|\n()]+|[^\s;&|()]+", command)
+        return re.findall(r"[;&|\n()<>]+|[^\s;&|()<>]+", command)
+
+
+def backtick_end(command, start):
+    i = start
+    while i < len(command):
+        if command[i] == "\\":
+            i += 2
+        elif command[i] == "`":
+            return i
+        else:
+            i += 1
+    block("an executable substitution cannot be inspected.")
+
+
+def substitution_end(command, start):
+    """Find the closing parenthesis of a $() command, respecting its own quotes."""
+    depth, quote, i = 1, None, start
+    while i < len(command):
+        ch = command[i]
+        if ch == "\\" and quote != "'":
+            i += 2
+            continue
+        if ch == quote:
+            quote = None
+        elif quote is None and ch in "'\"":
+            quote = ch
+        elif quote != "'":
+            if ch == "`":
+                i = backtick_end(command, i + 1)
+            elif command.startswith("$(", i):
+                i = substitution_end(command, i + 2)
+            elif quote is None and ch == "(":
+                depth += 1
+            elif quote is None and ch == ")":
+                depth -= 1
+                if depth == 0:
+                    return i
+        i += 1
+    block("an executable substitution cannot be inspected.")
+
+
+def check_substitutions(command, ctx, depth):
+    """Inspect executable substitutions without interpreting single-quoted text."""
+    quote, i = None, 0
+    while i < len(command):
+        ch = command[i]
+        if ch == "\\" and quote != "'":
+            i += 2
+            continue
+        if ch == quote:
+            quote = None
+        elif quote is None and ch in "'\"":
+            quote = ch
+        elif quote != "'":
+            if command.startswith("$(", i):
+                end = substitution_end(command, i + 2)
+                check_line(command[i + 2 : end], ctx, depth + 1)
+                i = end
+            elif ch == "`":
+                end = backtick_end(command, i + 1)
+                check_line(command[i + 1 : end], ctx, depth + 1)
+                i = end
+        i += 1
+
+
+def unwrap_command(command):
+    """Skip assignments and supported wrapper options before finding the executable."""
+    c = command
+    while c:
+        if ENV_ASSIGNMENT.match(c[0]):
+            c = c[1:]
+            continue
+        wrapper = os.path.basename(c[0])
+        if wrapper not in WRAPPERS:
+            break
+        switches, values = WRAPPER_FLAGS[wrapper]
+        i = 1
+        while i < len(c) and c[i].startswith("-") and c[i] != "-":
+            flag = c[i]
+            if flag == "--":
+                i += 1
+                break
+            if flag in switches:
+                i += 1
+            elif flag in values:
+                i += 2
+            elif any(
+                flag.startswith(name + "=") for name in values if name.startswith("--")
+            ) or any(flag.startswith(name) for name in values if len(name) == 2):
+                i += 1
+            else:
+                block(f"unsupported {wrapper} option {flag!r} cannot be inspected.")
+        if i > len(c):
+            block(f"missing value for a {wrapper} option.")
+        check_secret_paths(wrapper, c[1:i])
+        c = c[i:]
+    return c
 
 
 def split_commands(command):
     """Split a shell line into simple commands, given as token lists."""
     cmds, cur = [], []
     for tok in tokenize(command):
-        if set(tok) <= set(PUNCTUATION):
+        if set(tok) <= set(SEPARATORS):
             if cur:
                 cmds.append(cur)
             cur = []
@@ -76,14 +269,7 @@ def split_commands(command):
             cur.append(tok)
     if cur:
         cmds.append(cur)
-    # Strip leading env assignments and wrappers like sudo/env/time/command.
-    cleaned = []
-    for c in cmds:
-        while c and (ENV_ASSIGNMENT.match(c[0]) or c[0] in WRAPPERS):
-            c = c[1:]
-        if c:
-            cleaned.append(c)
-    return cleaned
+    return [unwrapped for c in cmds if (unwrapped := unwrap_command(c))]
 
 
 def flag_values(args, *names):
@@ -149,6 +335,194 @@ def check_minikube(args):
             f"(`-p spike`; got: {got}). The `dev` cluster must not be deleted. "
             "Ask the user to run it themselves if it's really intended."
         )
+
+
+# --- Secret-leak rules (issue #15, ADR-0005) ---------------------------------
+
+
+def positionals(args, value_flags):
+    """Return the arguments that are not flags or the values of value_flags."""
+    out, skip = [], False
+    for a in args:
+        if skip:
+            skip = False
+        elif a in value_flags:
+            skip = True
+        elif not a.startswith("-") or a == "-":
+            out.append(a)
+    return out
+
+
+def split_dashdash(args):
+    if "--" in args:
+        i = args.index("--")
+        return args[:i], args[i + 1 :]
+    return args, []
+
+
+def names_secret(resource):
+    """True for secret, secrets, secret/x, secrets.v1, or lists such as cm,secrets."""
+    kinds = resource.split("/")[0].split(",")
+    return any(k.lower().split(".")[0] in SECRET_KINDS for k in kinds)
+
+
+def output_formats(args):
+    values = flag_values(args, "-o", "--output")
+    for a in args:
+        if a.startswith("-o") and len(a) > 2 and not a.startswith("--"):
+            values.append(a[2:].lstrip("="))
+    return values
+
+
+def check_kubectl_secrets(args, ctx, depth):
+    head, tail = split_dashdash(args)
+    if any("/secrets" in r for r in flag_values(head, "--raw")):
+        block(
+            "`kubectl get --raw` on a /secrets path would print Secret values. "
+            + USE_SECRETS_VERIFY
+        )
+    pos = positionals(head, KUBECTL_VALUE_FLAGS)
+    verbs = [i for i, p in enumerate(pos) if p in KUBECTL_VERBS]
+    if not verbs:
+        return
+    verb, resources = pos[verbs[0]], pos[verbs[0] + 1 :]
+    if verb != "exec":
+        resources += tail
+    if verb in KUBECTL_READ_VERBS and any(names_secret(r) for r in resources):
+        block(
+            f"`kubectl {verb}` on Secrets is not allowed, with or without -o, "
+            "because it can print credentials. " + USE_SECRETS_VERIFY
+        )
+    if verb == "create" and resources and names_secret(resources[0]):
+        block(
+            "`kubectl create secret` is not allowed: it puts credentials on the "
+            "command line. Secrets come only from `make secrets`."
+        )
+    if verb == "get" and any("all" in r.split("/")[0].split(",") for r in resources):
+        dumps = [
+            f for f in output_formats(head) if KUBECTL_DUMP_OUTPUT.match(f) or not f
+        ]
+        if dumps:
+            block(
+                f"`kubectl get all -o {dumps[0]}` is not allowed: it dumps full "
+                "objects. Name the resource kinds you need instead."
+            )
+    if verb == "exec":
+        check_exec_env(args, tail)
+        if tail:
+            check_line(shlex.join(tail), ctx, depth + 1)
+
+
+def check_exec_env(args, tail):
+    if any("/proc/" in a and "environ" in a for a in args):
+        block("Reading /proc/*/environ is not allowed: it prints the environment.")
+    words = [w for t in tail for w in tokenize(t)]
+    if any(os.path.basename(w) in ENV_DUMPERS for w in words):
+        block(
+            "`kubectl exec ... -- env` or `printenv` is not allowed: pod "
+            "environments hold credentials. " + USE_SECRETS_VERIFY
+        )
+
+
+def check_helm_get(args):
+    pos = positionals(args, HELM_VALUE_FLAGS)
+    for i, p in enumerate(pos[:-1]):
+        if p == "get" and pos[i + 1] in HELM_GET_SECRET:
+            block(
+                f"`helm get {pos[i + 1]}` is not allowed: it prints rendered values, "
+                "which can hold credentials. Use `helm template` from the repo."
+            )
+
+
+def check_sops(args):
+    if len(args) == 1 and args[0] in SOPS_ALLOWED:
+        return
+    block(
+        "`sops` is only allowed with --version or --help. `make secrets` is the "
+        "only decryption path; " + USE_SECRETS_VERIFY
+    )
+
+
+def check_age(args):
+    for a in args:
+        short = re.fullmatch(r"-[A-Za-z]+", a)
+        if a == "--decrypt" or a.startswith("--decrypt=") or (short and "d" in a):
+            block(
+                "`age -d`/`--decrypt` is not allowed. `make secrets` is the only "
+                "decryption path; " + USE_SECRETS_VERIFY
+            )
+
+
+def git_subcommand(args):
+    i = 0
+    while i < len(args):
+        a = args[i]
+        if a in {"-C", "-c", "--git-dir", "--work-tree", "--namespace"}:
+            i += 2
+        elif a.startswith("-"):
+            i += 1
+        else:
+            return a
+    return None
+
+
+def expand_home(path):
+    home = os.environ.get("HOME") or os.path.expanduser("~")
+    path = path.replace("${HOME}", home).replace("$HOME", home)
+    return os.path.expanduser(path)
+
+
+def secret_path_reason(token):
+    """Return why a token names a secret path, or None."""
+    token = REDIRECTION.sub("", token).strip("\"'`")
+    for piece in [token] + re.split(r"[=:,]", token):
+        path = expand_home(piece.strip("\"'`"))
+        normalized = os.path.normpath(path)
+        parts = [c for c in path.split("/") if c]
+        if any(c.startswith(".env") for c in parts):
+            return f"{piece!r} names a .env* file"
+        last = parts[-1] if parts else ""
+        globs = [f for f in ENV_FILE_SAMPLES if fnmatch.fnmatchcase(f, last)]
+        if last.startswith(".") and globs:
+            return f"{piece!r} is a glob that matches .env* files"
+        if any(SECRET_DIR.search(p) for p in (path, piece, normalized)):
+            return f"{piece!r} is under ~/.config/sops/ or ~/.config/lakehouse/"
+        minikube_home = os.environ.get("MINIKUBE_HOME")
+        files_dir = (
+            os.path.normpath(os.path.join(expand_home(minikube_home), "files"))
+            if minikube_home
+            else None
+        )
+        if (
+            any(MINIKUBE_FILES.search(p) for p in (path, piece, normalized))
+            or files_dir
+            and (normalized == files_dir or normalized.startswith(files_dir + os.sep))
+        ):
+            return f"{piece!r} is under ~/.minikube/files/ (etcd encryption config)"
+    return None
+
+
+def check_secret_paths(prog, args):
+    if prog in PATH_EXEMPT or (
+        prog == "git" and git_subcommand(args) == "check-ignore"
+    ):
+        return
+    for a in args:
+        reason = secret_path_reason(a)
+        if reason:
+            block(
+                f"{reason}, which holds credentials. Only ls, test, [, stat and "
+                "`git check-ignore` may name it. Use `make secrets` or "
+                "`make secrets-verify` instead."
+            )
+
+
+def shell_script_index(args):
+    """Return the index of the script in `sh -c script` (also -lc, -ec), or None."""
+    for i, a in enumerate(args[:-1]):
+        if re.fullmatch(r"-[A-Za-z]*c[A-Za-z]*", a):
+            return i + 1
+    return None
 
 
 def current_branch(cwd):
@@ -251,24 +625,63 @@ def read_command(stream):
     return command, cwd
 
 
+class Context:
+    """Per-run state: the cwd, and the repo root, looked up once and only if needed."""
+
+    def __init__(self, cwd):
+        self.cwd = cwd
+        self._repo = None
+
+    def repo(self):
+        if self._repo is None:
+            self._repo = repo_root(self.cwd)
+        return self._repo
+
+
+def check_line(command, ctx, depth=0):
+    if depth > MAX_DEPTH:
+        block("the command nests shells too deeply to check.")
+    check_substitutions(command, ctx, depth)
+    for c in split_commands(command):
+        check_simple(c, ctx, depth)
+
+
+def check_simple(c, ctx, depth):
+    prog = os.path.basename(c[0])
+    args = c[1:]
+    # A nested script (sh -c, eval) is checked as a command line of its own below,
+    # so the path rule looks at its words, not at the script as one string.
+    script, plain = None, args
+    if prog == "eval":
+        script, plain = " ".join(args), []
+    elif prog in SHELLS:
+        i = shell_script_index(args)
+        if i is not None:
+            script, plain = args[i], args[:i] + args[i + 1 :]
+    check_secret_paths(prog, plain)
+    if prog == "kubectl":
+        check_kubectl(args)
+        check_kubectl_secrets(args, ctx, depth)
+    elif prog == "helm":
+        check_helm(args)
+        check_helm_get(args)
+    elif prog == "minikube":
+        check_minikube(args)
+    elif prog == "git":
+        check_git(args, ctx.cwd)
+    elif prog == "rm":
+        check_rm(args, ctx.cwd, ctx.repo())
+    elif prog == "sops":
+        check_sops(args)
+    elif prog == "age":
+        check_age(args)
+    if script is not None:
+        check_line(script, ctx, depth + 1)
+
+
 def main():
     command, cwd = read_command(sys.stdin)
-    repo = None
-    for c in split_commands(command):
-        prog = os.path.basename(c[0])
-        args = c[1:]
-        if prog == "kubectl":
-            check_kubectl(args)
-        elif prog == "helm":
-            check_helm(args)
-        elif prog == "minikube":
-            check_minikube(args)
-        elif prog == "git":
-            check_git(args, cwd)
-        elif prog == "rm":
-            if repo is None:
-                repo = repo_root(cwd)
-            check_rm(args, cwd, repo)
+    check_line(command, Context(cwd))
 
 
 def entrypoint():

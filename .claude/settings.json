@@ -14,6 +14,16 @@
       "Bash(gh run list:*)",
       "Bash(gh run view:*)",
       "Bash(gh label list:*)"
+    ],
+    "deny": [
+      "Read(**/.env*)",
+      "Read(~/.config/sops/**)",
+      "Read(~/.config/lakehouse/**)",
+      "Read(~/.minikube/files/**)",
+      "Read(**/.minikube/files/**)",
+      "Bash(kubectl get secret*)",
+      "Bash(kubectl describe secret*)",
+      "Bash(sops -d*)"
     ]
   },
   "hooks": {
