@@ -1,0 +1,5 @@
+CNPG Cluster {{ .Values.cluster.name }} ({{ .Values.cluster.instances }} instance) is defined in {{ .Values.namespace }}.
+Read-write endpoint: {{ include "postgres.rwHost" . }}:5432, database {{ .Values.bootstrap.database }}.
+Check it with:
+  kubectl -n {{ .Values.namespace }} get cluster {{ .Values.cluster.name }}
+  make postgres-check

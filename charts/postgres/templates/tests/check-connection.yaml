@@ -1,0 +1,64 @@
+{{- $c := .Values.check -}}
+# helm test pod, run by `make postgres-check` (issue #9). It runs in the
+# consumer namespace, so it reads the lh-catalog copy of the password: a
+# successful login proves that copy matches the lh-storage copy CNPG uses.
+# PGPASSWORD comes only from secretKeyRef; nothing prints it.
+apiVersion: v1
+kind: Pod
+metadata:
+  name: {{ .Values.cluster.name }}-check
+  namespace: {{ $c.namespace }}
+  labels:
+    {{- include "postgres.labels" . | nindent 4 }}
+    app.kubernetes.io/component: check
+  annotations:
+    helm.sh/hook: test
+    helm.sh/hook-delete-policy: before-hook-creation
+spec:
+  restartPolicy: Never
+  automountServiceAccountToken: false
+  securityContext:
+    runAsNonRoot: true
+    runAsUser: 26
+    runAsGroup: 26
+    seccompProfile:
+      type: RuntimeDefault
+  containers:
+    - name: psql
+      image: {{ include "postgres.image" . | quote }}
+      imagePullPolicy: {{ .Values.cluster.image.pullPolicy }}
+      command:
+        - /bin/sh
+        - -ec
+        - |
+          echo "host: $PGHOST db: $PGDATABASE"
+          echo "select 1: $(psql -X -tA -v ON_ERROR_STOP=1 -c 'select 1')"
+          echo "encoding: $(psql -X -tA -v ON_ERROR_STOP=1 -c "select pg_encoding_to_char(encoding) from pg_database where datname = '{{ $c.database }}'")"
+      env:
+        - name: PGHOST
+          value: {{ include "postgres.rwHost" . | quote }}
+        - name: PGPORT
+          value: "5432"
+        - name: PGDATABASE
+          value: {{ $c.database | quote }}
+        - name: PGSSLMODE
+          value: require
+        - name: PGCONNECT_TIMEOUT
+          value: "10"
+        - name: PGUSER
+          valueFrom:
+            secretKeyRef:
+              name: {{ $c.secretName }}
+              key: username
+        - name: PGPASSWORD
+          valueFrom:
+            secretKeyRef:
+              name: {{ $c.secretName }}
+              key: password
+      resources:
+        {{- toYaml $c.resources | nindent 8 }}
+      securityContext:
+        allowPrivilegeEscalation: false
+        readOnlyRootFilesystem: true
+        capabilities:
+          drop: ["ALL"]
