@@ -80,6 +80,26 @@ jobs:
       - name: make helm-template
         run: make helm-template
 
+  # gitleaks over the PR diff (ADR-0005, #16), on pull requests only. Full
+  # fetch depth, so `git merge-base origin/main HEAD` finds the merge base.
+  # make install-gitleaks fetches the pinned gitleaks and checks its sha256
+  # (GITLEAKS_VERSION and digests in mk/lint.mk); no gitleaks Action is used.
+  secrets-scan:
+    name: secrets-scan
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: make install-gitleaks
+        run: make install-gitleaks
+
+      - name: make secrets-scan
+        run: make secrets-scan
+
   # The hooks run under the system python3 (3.9 on macOS), not the uv venv, so
   # their stdlib-only unittest suite runs on a bare 3.9 and on 3.12. This job
   # calls unittest directly, not a make target: the make targets run through
