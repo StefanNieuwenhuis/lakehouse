@@ -4,7 +4,7 @@ Date: 2026-11-28
 
 ## Status
 
-Accepted, amended after the PR #14 review, and amended for the smoke gate after the object-store spike (issue #3) on 2026-11-28. The namespace-per-layer layout is decided (PR #14 merged). It replaces the earlier single `dev` namespace. See the spike #3 amendment at the end: the smoke Job runs its round trip 5 times in a row with one PyIceberg worker, any 403 fails the gate, there are no retries, and drops go through Lakekeeper. Amended again by issue #20 (2026-11-29): the cluster lock covers `smoke-phase*`, and the file-ownership rows for `tools/`, `.claude/commands/`, `graphify-out/` and `.gitattributes` are added.
+Accepted, amended after the PR #14 review, and amended for the smoke gate after the object-store spike (issue #3) on 2026-11-28. The namespace-per-layer layout is decided (PR #14 merged). It replaces the earlier single `dev` namespace. See the spike #3 amendment at the end: the smoke Job runs its round trip 5 times in a row with one PyIceberg worker, any 403 fails the gate, there are no retries, and drops go through Lakekeeper. Amended again by issue #20 (2026-11-29): the cluster lock covers `smoke-phase*`, and the file-ownership rows for `tools/`, `.claude/commands/`, `graphify-out/` and `.gitattributes` are added. Amended on 2026-11-29 (issue #7): the `lh-storage` storage quota is 64 GiB, not 40 GiB, because the SeaweedFS volume server PVC is 50 GiB. See the issue #7 amendment at the end.
 
 ## Context
 
@@ -42,7 +42,7 @@ Each `lh-` namespace has a `ResourceQuota`, sized as the component limits in thi
 
 | Namespace | Steady-state limits | Quota limits.cpu / limits.memory | Quota requests.cpu / requests.memory | Storage |
 |---|---|---|---|---|
-| `lh-storage` | SeaweedFS 1 / 2 GiB + Postgres 1 / 1 GiB | 3 / 4.5 GiB | 2 / 3 GiB | 8 PVCs, 40 GiB |
+| `lh-storage` | SeaweedFS 1 / 2 GiB + Postgres 1 / 1 GiB | 3 / 4.5 GiB | 2 / 3 GiB | 8 PVCs, 64 GiB |
 | `lh-catalog` | Lakekeeper 0.5 / 512 MiB, migration and bootstrap Jobs 0.25 / 256 MiB each | 2 / 2 GiB | 1 / 1 GiB | 0 PVCs |
 | `lh-ops` | CNPG operator 0.5 / 512 MiB, smoke Job 1 / 1 GiB | 2.5 / 2.5 GiB | 1 / 1.5 GiB | 0 PVCs |
 
@@ -182,3 +182,15 @@ This amends what "Smoke test" says about the script (one create, write, read and
 - **Drop through Lakekeeper:** each round trip drops its table with `purge_table` (warehouse delete profile `hard`) and then drops its namespace, all through Lakekeeper. The script never calls `FileIO.delete()` or s3fs `rm` (ADR-0005's amendment).
 - **Phase 1 done** is unchanged in shape: from `minikube delete`, `make cluster-up deploy smoke-phase1` passes, a second `make smoke-phase1` also passes, and both runs pass with the NetworkPolicies on. Each of those runs now contains the 5 round trips above.
 - Changing the repeat count, the worker setting or the no-retry rule needs a new amendment to this ADR. Lifting the one-worker condition follows ADR-0005's amendment.
+
+## Amendment (2026-11-29, issue #7): lh-storage storage quota raised to 64 GiB
+
+Context: on PR #43 (issue #7), the user asked for a 50 GiB SeaweedFS volume server data PVC instead of 10 GiB. SeaweedFS then claims 53 GiB (master 1 GiB, volume server 50 GiB, filer 2 GiB). With the CNPG Postgres PVC (5 GiB, issue #9), `lh-storage` holds 58 GiB in steady state, which doesn't fit the 40 GiB quota.
+
+This amends the `lh-storage` storage cell in "Resource quotas". The rest of the decision is unchanged.
+
+- **Quota:** `lh-storage` `requests.storage` goes from 40 GiB to **64 GiB**, which leaves 6 GiB of headroom over the 58 GiB steady state. `persistentvolumeclaims` stays at 8. The CPU and memory quotas are unchanged. The value lives in `infra/minikube/quotas.yaml`.
+- **Cluster total:** `lh-catalog` and `lh-ops` keep `requests.storage: 0`, so 64 GiB is the most the cluster can claim through PVCs.
+- **The quota is the effective cap:** the minikube hostpath provisioner doesn't enforce PVC sizes, so a pod can write past its claim until the node disk fills. The dev node's disk (`df -h /var`) is 126G in total with 80G free.
+- **Resizing is manual and destroys data:** StorageClass `standard` has `allowVolumeExpansion: false`, and StatefulSet `volumeClaimTemplates` are immutable. `make undeploy` keeps PVCs. To change a PVC size, the StatefulSet and its PVC must be deleted by hand (data loss), then `make deploy` runs again. No make target does this.
+- Changing the `lh-storage` storage quota again needs a new amendment to this ADR.
