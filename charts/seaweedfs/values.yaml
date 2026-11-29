@@ -14,7 +14,9 @@
 #   = 1000m / 2048Mi. Requests: 250m / 640Mi. The helm test pod (s3Check,
 #   100m/64Mi) runs only during `make storage-check`.
 #
-# PVCs (lh-storage quota: 8 PVCs, 40Gi): master 1Gi, volume 10Gi, filer 2Gi.
+# PVCs (lh-storage quota: 8 PVCs, 64Gi): master 1Gi, volume 50Gi, filer 2Gi
+# = 53Gi. minikube's `standard` StorageClass can't expand a PVC, so a size
+# change means recreating the volume StatefulSet and its PVC (data loss).
 
 seaweedfs:
   global:
@@ -34,7 +36,7 @@ seaweedfs:
 
   master:
     replicas: 1
-    # Small volumes, so the 10Gi volume PVC holds enough of them for one
+    # Small volumes, so the 50Gi volume PVC holds enough of them for one
     # collection per bucket.
     volumeSizeLimitMB: 256
     data:
@@ -52,7 +54,7 @@ seaweedfs:
     dataDirs:
       - name: data1
         type: persistentVolumeClaim
-        size: 10Gi
+        size: 50Gi
         storageClass: standard
         maxVolumes: 0
     logs:
@@ -106,9 +108,10 @@ seaweedfs:
 # path-style with SigV4 through curl, with the keys from Secret
 # s3-credentials by secretKeyRef, and prints only the bucket names and the
 # HTTP status codes. Same pinned image as the servers (it ships curl 8.x
-# with --aws-sigv4), so no extra image is pulled.
+# with --aws-sigv4), so no extra image is pulled: the template renders
+# "<imageRepository>:<seaweedfs.image.tag>", so the digest is set once above.
 s3Check:
-  image: "chrislusf/seaweedfs:4.55@sha256:7ca46aeae2f223b37e5d91593c17ab37738eec6df6ab69b48a0487f7643342b9"
+  imageRepository: chrislusf/seaweedfs
   credentialsSecret: s3-credentials
   region: us-east-1
   resources:

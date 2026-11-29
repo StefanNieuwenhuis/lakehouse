@@ -17,7 +17,10 @@ spec:
     requests.cpu: "2"
     requests.memory: 3Gi
     persistentvolumeclaims: "8"
-    requests.storage: 40Gi
+    # 64Gi (#7): SeaweedFS 53Gi (master 1, volume 50, filer 2) + Postgres
+    # 5Gi = 58Gi, plus 6Gi headroom for one extra Postgres-sized PVC (CNPG
+    # instance re-create or a short-lived Job PVC). Fits the node disk.
+    requests.storage: 64Gi
 ---
 apiVersion: v1
 kind: ResourceQuota
