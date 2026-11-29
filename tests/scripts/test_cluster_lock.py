@@ -318,7 +318,16 @@ def make_env(lock_env, tmp_path):
     calls = tmp_path / "helm.log"
     fake_helm.write_text(f'#!/bin/sh\necho "$*" >> {calls}\n')
     fake_helm.chmod(0o755)
-    return {**lock_env, "HELM": str(fake_helm)}, calls
+    fake_secrets = tmp_path / "secrets"
+    fake_secrets.write_text(
+        '#!/bin/sh\n"$CLUSTER_LOCK" held || exit 1\necho "==> secrets: stubbed"\n'
+    )
+    fake_secrets.chmod(0o755)
+    return {
+        **lock_env,
+        "HELM": str(fake_helm),
+        "SECRETS_SCRIPT": str(fake_secrets),
+    }, calls
 
 
 def make(env, *args):

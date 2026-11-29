@@ -57,3 +57,71 @@ Docker Desktop VM). No copy is ever written to the repo.
 `lh-storage`, `lh-catalog` and `lh-ops`, each with a `ResourceQuota` named
 `lh-quota` (numbers from ADR-0006) and no `LimitRange`, so a pod without
 requests and limits is rejected.
+
+## Secrets (`make secrets`, `make secrets-verify`)
+
+Decisions: [ADR-0005](../../docs/adr/0005-secrets-catalog-auth-and-storage-credentials.md).
+The targets live in `mk/deploy.mk` and the logic in `scripts/secrets.sh`. Both
+targets take the cluster lock, and `make deploy` runs `make secrets` first.
+
+Pinned tools (`versions.mk`): sops 3.13.3 and age v1.3.2 (`age`, `age-keygen`),
+found on `PATH` or in `.tools/bin`. `make secrets` fails with an `ERROR:` line
+naming the tool, the version found and the version required.
+
+- **Age key**: `~/.config/sops/age/keys.txt` (override: `SOPS_AGE_KEY_FILE`),
+  mode 0600, generated only if missing. The recipient is derived from it, so no
+  `.sops.yaml` exists in the repo.
+- **Credentials file**: `.env.dev.sops` in the root of the main checkout (the
+  parent of git's common dir), shared by every worktree (override:
+  `SECRETS_ENV_FILE`, absolute path). It is a SOPS (age) encrypted dotenv file,
+  gitignored by `.env.dev*`; `make secrets` refuses to run if it is not ignored.
+  Keys: `S3_ACCESS_KEY_ID`, `S3_SECRET_ACCESS_KEY`, `LAKEKEEPER_PG_PASSWORD`,
+  `LAKEKEEPER_PG_ENCRYPTION_KEY`. Missing keys get random values; existing
+  values are never changed.
+- Decryption is in memory only (shell variables and pipes; no heredocs, no
+  temp file holds plaintext). Errors name keys, never values, and sops and
+  kubectl output that could contain a value is suppressed.
+- Apply is `kubectl apply --server-side --field-manager=make-secrets`, so no
+  `last-applied-configuration` annotation copies the data. If an in-cluster
+  value differs from the file, `make secrets` aborts without applying
+  (values are never rotated, so that means the file or key was replaced).
+  There is no override; the only recovery is the one below.
+- `make secrets-verify` prints, per Secret key, the sha256 of the in-cluster
+  value and of the file value and whether they match. It also fails if a Secret
+  labelled `app.kubernetes.io/managed-by=make-secrets` exists outside the
+  table below (for example in `lh-ops`).
+
+### Secret names, types and keys (for the consuming charts)
+
+All are labelled `app.kubernetes.io/managed-by: make-secrets` and
+`app.kubernetes.io/part-of: lakehouse`. Charts reference them by name through
+`existingSecret` or `secretKeyRef`; they never create them.
+
+| Namespace | Secret | Type | Keys | Consumer |
+|---|---|---|---|---|
+| `lh-storage` | `s3-credentials` | `Opaque` | `access-key-id`, `secret-access-key` | check pods, bucket tooling (#7) |
+| `lh-storage` | `seaweedfs-s3-config` | `Opaque` | `seaweedfs_s3_config` (SeaweedFS identity JSON, identity `lakehouse-admin`) | SeaweedFS `s3.existingConfigSecret` (#7) |
+| `lh-storage` | `pg-lakekeeper` | `kubernetes.io/basic-auth` | `username` (`lakekeeper`), `password`; label `cnpg.io/reload: "true"` | CNPG managed role `passwordSecret` (#9) |
+| `lh-catalog` | `s3-credentials` | `Opaque` | `access-key-id`, `secret-access-key` | bootstrap Job: warehouse storage credential (#11) |
+| `lh-catalog` | `pg-lakekeeper` | `kubernetes.io/basic-auth` | `username` (`lakekeeper`), `password`; label `cnpg.io/reload: "true"` | Lakekeeper DB connection and migration Job (#10) |
+| `lh-catalog` | `lakekeeper-encryption-key` | `Opaque` | `encryption-key` | Lakekeeper Postgres encryption key (#10) |
+| `lh-ops` | (none) | | | |
+
+### Losing `.env.dev.sops` or the age key is destructive
+
+There is no rotation and no second copy. Without both the file and the age key,
+the values can't be recovered, and a new `make secrets` would generate new ones:
+
+- Postgres keeps the old `lakekeeper` password, so Lakekeeper can't connect;
+- Lakekeeper can't decrypt the warehouse storage credentials it stored in
+  Postgres with the old encryption key;
+- SeaweedFS and every client would disagree about the S3 key pair.
+
+`make secrets` detects this (the in-cluster values differ) and stops without
+applying anything. Recovery is a fresh cluster, which loses all lakehouse data:
+
+1. Back up the age key now, outside the repo and off this machine's disk
+   (for example in a password manager): `~/.config/sops/age/keys.txt`.
+2. If the file or the key is gone, recreate the cluster: `minikube delete -p dev`
+   (run it yourself; agents may not), then `make cluster-up deploy`. A fresh
+   cluster has no Secrets, so `make secrets` applies the new values.
