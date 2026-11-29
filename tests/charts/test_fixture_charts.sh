@@ -83,5 +83,16 @@ expect dev_values_schema_error_fails_helm_template template broken-dev-values fa
 expect missing_schema_fails_helm_template template broken-missing-schema fail \
   "could not find schema for Widget"
 
+# AC (#8): the non-strict schema fallback applies to CustomResourceDefinition
+# only. The CRD passes through the fallback pass, while a core kind with an
+# unknown field still fails strict validation in the strict pass.
+expect crd_fallback_is_crd_only_non_crd_still_strict_helm_template template broken-crd-fallback-strict fail \
+  "ConfigMap ci-cfg is invalid" \
+  "additional properties 'unknownField' not allowed" \
+  "Summary: 1 resource found in 1 file - Valid: 0, Invalid: 1, Errors: 0, Skipped: 0" \
+  "CustomResourceDefinition only, non-strict schema fallback (#8)" \
+  "/${K8S_SCHEMAS_SHA:-}/v${KUBERNETES_VERSION:-}-standalone-strict/configmap-v1.json" \
+  "Summary: 1 resource found in 1 file - Valid: 1, Invalid: 0, Errors: 0, Skipped: 0"
+
 echo "==> test-charts: $passed passed, $failed failed"
 [ "$failed" -eq 0 ]

@@ -1,0 +1,10 @@
+---
+# Test fixture for make test-charts (#8). A CustomResourceDefinition must pass
+# through the non-strict CRD schema fallback, while a core kind with an unknown
+# field must still fail strict validation.
+apiVersion: v2
+name: broken-crd-fallback-strict
+description: Valid CRD plus a ConfigMap with an unknown field; kubeconform must fail on the ConfigMap only.
+type: application
+version: 0.1.0
+appVersion: "1.0.0"
