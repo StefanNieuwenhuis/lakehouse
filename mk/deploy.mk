@@ -26,8 +26,8 @@ SUBMAKE      := $(MAKE) --no-print-directory
 # Ordered list of <release>:<ns> pairs, in install (dependency) order. The
 # chart is charts/<release>, the namespace is lh-<ns>. Chart issues append
 # here, for example (ADR-0006): cnpg-operator:ops postgres:storage
-# seaweedfs:storage lakekeeper:catalog. Empty until the first chart lands.
-DEPLOY_RELEASES :=
+# seaweedfs:storage lakekeeper:catalog.
+DEPLOY_RELEASES := cnpg-operator:ops
 
 HELM ?= helm
 
@@ -89,6 +89,7 @@ deploy-locked:
 	for pair in $(DEPLOY_RELEASES); do \
 	  $(SPLIT_PAIR); \
 	  echo "==> deploy: $$rel -> lh-$$ns"; \
+	  $(HELM) dependency build --skip-refresh "charts/$$rel"; \
 	  $(HELM) upgrade --install "$$rel" "charts/$$rel" -n "lh-$$ns" --wait --timeout 10m; \
 	done
 	@$(SUBMAKE) bootstrap
