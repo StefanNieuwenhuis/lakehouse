@@ -1,4 +1,100 @@
 # mk/deploy.mk - owner: platform-engineer (ADR-0006).
-# Targets: secrets, secrets-verify, deploy, undeploy, bootstrap.
+# Targets: secrets, deploy, undeploy, bootstrap (secrets-verify arrives
+# with #6).
 #
-# Empty stub; the platform-engineer adds the targets.
+#   deploy     take the cluster lock, run `secrets`, install every release in
+#              DEPLOY_RELEASES in order, then run `bootstrap`.
+#   undeploy   take the cluster lock, then `helm uninstall -n lh-<ns>` every
+#              release in DEPLOY_RELEASES in reverse order.
+#   secrets    take the cluster lock and apply the Secrets. Skeleton; #6
+#              fills it.
+#   bootstrap  take the cluster lock and run the bootstrap Job in lh-catalog.
+#              Skeleton; a later chart issue fills it.
+#
+# Cluster lock: every target here runs through `scripts/cluster-lock.sh with`,
+# a host-wide lock shared by all worktrees. Nested targets (`deploy` running
+# `secrets` and `bootstrap`) see the exported CLUSTER_LOCK_HELD marker and
+# reuse the lock instead of deadlocking. The `-locked` targets are internal:
+# they refuse to run unless the caller holds the lock.
+
+CLUSTER_LOCK := scripts/cluster-lock.sh
+SUBMAKE      := $(MAKE) --no-print-directory
+
+# Ordered list of <release>:<ns> pairs, in install (dependency) order. The
+# chart is charts/<release>, the namespace is lh-<ns>. Chart issues append
+# here, for example (ADR-0006): cnpg-operator:ops postgres:storage
+# seaweedfs:storage lakekeeper:catalog. Empty until the first chart lands.
+DEPLOY_RELEASES :=
+
+HELM ?= helm
+
+# $(call reverse,<words>): the words in reverse order.
+reverse = $(if $(1),$(call reverse,$(wordlist 2,$(words $(1)),$(1))) $(firstword $(1)))
+
+# Shell snippet: split $$pair into $$rel and $$ns, and reject anything that
+# isn't <release>:<ns> with a lowercase namespace suffix, so every helm call
+# uses `-n lh-<ns>` exactly. The recipes validate every entry before the
+# first helm call, so a bad entry never leaves a half-applied list.
+define SPLIT_PAIR
+rel="$${pair%%:*}"; ns="$${pair#*:}"; \
+case "$$pair" in \
+  *:*) ;; \
+  *) echo "ERROR: bad DEPLOY_RELEASES entry '$$pair' (want <release>:<ns>, ns in [a-z]+)" >&2; exit 1 ;; \
+esac; \
+case "$$pair" in \
+  *[![:lower:][:digit:]:-]*|:*|*:|*:*:*) echo "ERROR: bad DEPLOY_RELEASES entry '$$pair' (want <release>:<ns>, ns in [a-z]+)" >&2; exit 1 ;; \
+esac; \
+case "$$ns" in *[![:lower:]]*) echo "ERROR: bad namespace '$$ns' in '$$pair' (want [a-z]+)" >&2; exit 1 ;; esac
+endef
+
+REQUIRE_LOCK = @$(CLUSTER_LOCK) held || { echo "ERROR: $@ is internal; run it through its public target, which takes the cluster lock" >&2; exit 1; }
+
+.PHONY: secrets deploy undeploy bootstrap secrets-locked deploy-locked undeploy-locked bootstrap-locked
+
+## deploy: secrets, every release in DEPLOY_RELEASES in order, then bootstrap.
+deploy:
+	@$(CLUSTER_LOCK) with deploy -- $(SUBMAKE) deploy-locked
+
+## undeploy: helm uninstall -n lh-<ns> every release, in reverse order.
+undeploy:
+	@$(CLUSTER_LOCK) with undeploy -- $(SUBMAKE) undeploy-locked
+
+## secrets: apply the Secrets into their lh- namespaces (skeleton, #6).
+secrets:
+	@$(CLUSTER_LOCK) with secrets -- $(SUBMAKE) secrets-locked
+
+## bootstrap: run the bootstrap Job in lh-catalog (skeleton).
+bootstrap:
+	@$(CLUSTER_LOCK) with bootstrap -- $(SUBMAKE) bootstrap-locked
+
+deploy-locked:
+	$(REQUIRE_LOCK)
+	@$(SUBMAKE) secrets
+	@set -eu; \
+	if [ -z "$(strip $(DEPLOY_RELEASES))" ]; then echo "==> deploy: no releases in DEPLOY_RELEASES yet"; fi; \
+	for pair in $(DEPLOY_RELEASES); do $(SPLIT_PAIR); done; \
+	for pair in $(DEPLOY_RELEASES); do \
+	  $(SPLIT_PAIR); \
+	  echo "==> deploy: $$rel -> lh-$$ns"; \
+	  $(HELM) upgrade --install "$$rel" "charts/$$rel" -n "lh-$$ns" --wait --timeout 10m; \
+	done
+	@$(SUBMAKE) bootstrap
+
+undeploy-locked:
+	$(REQUIRE_LOCK)
+	@set -eu; \
+	if [ -z "$(strip $(DEPLOY_RELEASES))" ]; then echo "==> undeploy: no releases in DEPLOY_RELEASES yet"; fi; \
+	for pair in $(DEPLOY_RELEASES); do $(SPLIT_PAIR); done; \
+	for pair in $(strip $(call reverse,$(DEPLOY_RELEASES))); do \
+	  $(SPLIT_PAIR); \
+	  echo "==> undeploy: $$rel from lh-$$ns"; \
+	  $(HELM) uninstall "$$rel" -n "lh-$$ns" --ignore-not-found --wait; \
+	done
+
+secrets-locked:
+	$(REQUIRE_LOCK)
+	@echo "==> secrets: skeleton, nothing to apply yet (#6)"
+
+bootstrap-locked:
+	$(REQUIRE_LOCK)
+	@echo "==> bootstrap: skeleton, no bootstrap Job yet"
