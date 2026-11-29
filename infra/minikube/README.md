@@ -85,7 +85,7 @@ naming the tool, the version found and the version required.
   `last-applied-configuration` annotation copies the data. If an in-cluster
   value differs from the file, `make secrets` aborts without applying
   (values are never rotated, so that means the file or key was replaced).
-  `SECRETS_ALLOW_OVERWRITE=1` overrides this, only for the recovery below.
+  There is no override; the only recovery is the one below.
 - `make secrets-verify` prints, per Secret key, the sha256 of the in-cluster
   value and of the file value and whether they match. It also fails if a Secret
   labelled `app.kubernetes.io/managed-by=make-secrets` exists outside the
@@ -124,6 +124,4 @@ applying anything. Recovery is a fresh cluster, which loses all lakehouse data:
    (for example in a password manager): `~/.config/sops/age/keys.txt`.
 2. If the file or the key is gone, recreate the cluster: `minikube delete -p dev`
    (run it yourself; agents may not), then `make cluster-up deploy`. A fresh
-   cluster has no Secrets, so `make secrets` applies the new values. On a
-   cluster you keep, `SECRETS_ALLOW_OVERWRITE=1 make secrets` is safe only
-   before any consumer has stored data.
+   cluster has no Secrets, so `make secrets` applies the new values.

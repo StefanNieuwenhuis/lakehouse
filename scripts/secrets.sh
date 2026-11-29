@@ -35,9 +35,6 @@
 #   SOPS_VERSION, AGE_VERSION  pinned versions; the tools must match exactly.
 #   KUBE_CONTEXT               kubectl context (the minikube profile, `dev`).
 #   CLUSTER_LOCK               path to scripts/cluster-lock.sh.
-#   SECRETS_ALLOW_OVERWRITE=1  apply even if an in-cluster value differs from
-#                              the file (by default that aborts: it means the
-#                              file or key was lost, see infra/minikube/README.md).
 set -euo pipefail
 set +x
 umask 077
@@ -330,11 +327,7 @@ apply_secrets() {
     done
   done
   if [ -n "$conflicts" ]; then
-    if [ "${SECRETS_ALLOW_OVERWRITE:-0}" = 1 ]; then
-      log "WARNING: overwriting differing in-cluster values (SECRETS_ALLOW_OVERWRITE=1):$conflicts"
-    else
-      die "in-cluster values differ from $(basename "$ENV_FILE") for:$conflicts. Values are never rotated, so the file or age key was probably lost or replaced. Nothing was applied. See infra/minikube/README.md (recovery: recreate the cluster)."
-    fi
+    die "in-cluster values differ from $(basename "$ENV_FILE") for:$conflicts. Values are never rotated, so the file or age key was probably lost or replaced. Nothing was applied. Recovery (ADR-0005): recreate the cluster with 'minikube delete -p dev' (run it yourself; agents may not), then 'make cluster-up deploy'. See infra/minikube/README.md."
   fi
 
   for entry in $PLACEMENT; do
