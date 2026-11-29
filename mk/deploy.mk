@@ -30,6 +30,7 @@ SUBMAKE      := $(MAKE) --no-print-directory
 DEPLOY_RELEASES := cnpg-operator:ops
 
 HELM ?= helm
+SECRETS_SCRIPT ?= scripts/secrets.sh
 
 # $(call reverse,<words>): the words in reverse order.
 reverse = $(if $(1),$(call reverse,$(wordlist 2,$(words $(1)),$(1))) $(firstword $(1)))
@@ -107,11 +108,11 @@ undeploy-locked:
 
 secrets-locked:
 	$(REQUIRE_LOCK)
-	@$(SECRETS_ENV) scripts/secrets.sh apply
+	@$(SECRETS_ENV) $(SECRETS_SCRIPT) apply
 
 secrets-verify-locked:
 	$(REQUIRE_LOCK)
-	@$(SECRETS_ENV) scripts/secrets.sh verify
+	@$(SECRETS_ENV) $(SECRETS_SCRIPT) verify
 
 bootstrap-locked:
 	$(REQUIRE_LOCK)
