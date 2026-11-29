@@ -1,13 +1,16 @@
 # mk/deploy.mk - owner: platform-engineer (ADR-0006).
-# Targets: secrets, deploy, undeploy, bootstrap (secrets-verify arrives
-# with #6).
+# Targets: secrets, secrets-verify, deploy, undeploy, bootstrap.
 #
 #   deploy     take the cluster lock, run `secrets`, install every release in
 #              DEPLOY_RELEASES in order, then run `bootstrap`.
 #   undeploy   take the cluster lock, then `helm uninstall -n lh-<ns>` every
 #              release in DEPLOY_RELEASES in reverse order.
-#   secrets    take the cluster lock and apply the Secrets. Skeleton; #6
-#              fills it.
+#   secrets    take the cluster lock, ensure the age key and .env.dev.sops,
+#              and apply each value only to the namespaces that consume it
+#              (scripts/secrets.sh, ADR-0005).
+#   secrets-verify  take the cluster lock and print, per Secret key, the
+#              sha256 of the in-cluster and the file value and whether they
+#              match. Never prints a value.
 #   bootstrap  take the cluster lock and run the bootstrap Job in lh-catalog.
 #              Skeleton; a later chart issue fills it.
 #
@@ -49,7 +52,13 @@ endef
 
 REQUIRE_LOCK = @$(CLUSTER_LOCK) held || { echo "ERROR: $@ is internal; run it through its public target, which takes the cluster lock" >&2; exit 1; }
 
-.PHONY: secrets deploy undeploy bootstrap secrets-locked deploy-locked undeploy-locked bootstrap-locked
+# scripts/secrets.sh gets the pinned sops/age versions (infra/minikube/versions.mk)
+# and finds them on PATH or in $(TOOLS_DIR).
+SECRETS_ENV = SOPS_VERSION="$(SOPS_VERSION)" AGE_VERSION="$(AGE_VERSION)" \
+              KUBE_CONTEXT="$(MINIKUBE_PROFILE)" CLUSTER_LOCK="$(CLUSTER_LOCK)" \
+              PATH="$(TOOLS_DIR):$$PATH"
+
+.PHONY: secrets secrets-verify deploy undeploy bootstrap secrets-locked secrets-verify-locked deploy-locked undeploy-locked bootstrap-locked
 
 ## deploy: secrets, every release in DEPLOY_RELEASES in order, then bootstrap.
 deploy:
@@ -59,9 +68,13 @@ deploy:
 undeploy:
 	@$(CLUSTER_LOCK) with undeploy -- $(SUBMAKE) undeploy-locked
 
-## secrets: apply the Secrets into their lh- namespaces (skeleton, #6).
+## secrets: create/extend .env.dev.sops and apply its Secrets to their lh- namespaces.
 secrets:
 	@$(CLUSTER_LOCK) with secrets -- $(SUBMAKE) secrets-locked
+
+## secrets-verify: sha256 of each in-cluster Secret key vs .env.dev.sops (digests only).
+secrets-verify:
+	@$(CLUSTER_LOCK) with secrets-verify -- $(SUBMAKE) secrets-verify-locked
 
 ## bootstrap: run the bootstrap Job in lh-catalog (skeleton).
 bootstrap:
@@ -93,7 +106,11 @@ undeploy-locked:
 
 secrets-locked:
 	$(REQUIRE_LOCK)
-	@echo "==> secrets: skeleton, nothing to apply yet (#6)"
+	@$(SECRETS_ENV) scripts/secrets.sh apply
+
+secrets-verify-locked:
+	$(REQUIRE_LOCK)
+	@$(SECRETS_ENV) scripts/secrets.sh verify
 
 bootstrap-locked:
 	$(REQUIRE_LOCK)

@@ -25,3 +25,11 @@ MINIKUBE_CPUS      := 8
 MINIKUBE_MEMORY    := 24g
 MINIKUBE_DISK_SIZE := 80g
 MINIKUBE_CNI       := calico
+
+# Secrets tooling (ADR-0005, issue #6). `make secrets` and `make
+# secrets-verify` fail unless these exact versions are on PATH or in
+# .tools/bin. Releases: github.com/getsops/sops (sops-v3.13.3.checksums.txt)
+# and github.com/FiloSottile/age (asset digests on the release page).
+# Verified 2026-11-29.
+SOPS_VERSION := 3.13.3
+AGE_VERSION  := v1.3.2

@@ -12,6 +12,8 @@ build/
 .coverage
 htmlcov/
 .env
+# SOPS-encrypted credentials and any plaintext sibling (ADR-0005, #6)
+.env.dev*
 
 # macOS
 .DS_Store
