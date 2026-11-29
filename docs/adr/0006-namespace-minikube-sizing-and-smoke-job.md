@@ -4,7 +4,7 @@ Date: 2026-11-28
 
 ## Status
 
-Accepted, amended after the PR #14 review, and amended for the smoke gate after the object-store spike (issue #3) on 2026-11-28. The namespace-per-layer layout is decided (PR #14 merged). It replaces the earlier single `dev` namespace. See the spike #3 amendment at the end: the smoke Job runs its round trip 5 times in a row with one PyIceberg worker, any 403 fails the gate, there are no retries, and drops go through Lakekeeper.
+Accepted, amended after the PR #14 review, and amended for the smoke gate after the object-store spike (issue #3) on 2026-11-28. The namespace-per-layer layout is decided (PR #14 merged). It replaces the earlier single `dev` namespace. See the spike #3 amendment at the end: the smoke Job runs its round trip 5 times in a row with one PyIceberg worker, any 403 fails the gate, there are no retries, and drops go through Lakekeeper. Amended again by issue #20 (2026-11-29): the cluster lock covers `smoke-phase*`, and the file-ownership rows for `tools/`, `.claude/commands/`, `graphify-out/` and `.gitattributes` are added.
 
 ## Context
 
@@ -88,7 +88,7 @@ The quota numbers live in `infra/minikube/`, and an issue may tune them with the
 - `scripts/cluster-lock.sh` (`scripts/` is owned by platform-engineer) provides `acquire <target>` and `release`. It works across worktrees because it locks a fixed host path outside any checkout (for example `${XDG_CACHE_HOME:-$HOME/.cache}/lakehouse/cluster.lock`), created atomically (`mkdir`).
 - The lock records holder, target, worktree, PID and start time. A lock older than a configurable stale timeout (default 30 minutes), or held by a dead PID, may be taken over, with a warning. `acquire` waits with a timeout and fails with a message that names the current holder.
 - It is **re-entrant within one make invocation**: the holder exports a marker, so nested targets (for example `deploy` calling `secrets` and `bootstrap`) don't deadlock. Release happens on exit, including on failure (trap).
-- Every target that changes or exercises cluster state takes the lock: `secrets` (the apply step), `deploy`, `undeploy`, `bootstrap` and `smoke-phase1`. Read-only targets (`lint`, `test`, `helm-template`) don't.
+- Every target that changes or exercises cluster state takes the lock: `secrets` (the apply step), `deploy`, `undeploy`, `bootstrap` and every `smoke-phase*` target. Read-only targets (`lint`, `test`, `helm-template`) don't.
 
 ### Makefile structure and target ownership
 
@@ -105,6 +105,14 @@ The top-level `Makefile` is thin and includes one file per area, each with one o
 
 - `deploy` runs `secrets`, installs all charts into their `lh-` namespaces in dependency order (CNPG operator, Postgres, SeaweedFS, Lakekeeper), waits for readiness, then runs `bootstrap`. `bootstrap` runs as an in-cluster Job in `lh-catalog`.
 - `undeploy` runs `helm uninstall -n lh-<ns>` per release, in reverse order.
+
+Other paths with one owner (amended by issue #20):
+
+| Path | Owner |
+|---|---|
+| `tools/` (for example `tools/board.sh`) | test-engineer |
+| `graphify-out/`, `.gitattributes` | test-engineer |
+| `.claude/commands/` | orchestrator |
 
 ### Smoke test
 
@@ -130,7 +138,7 @@ The top-level `Makefile` is thin and includes one file per area, each with one o
 | 5 | 11, then 12's gate run |
 | 6 | 17 |
 
-Issue numbers are planning numbers. `docs/architecture.md` maps them to titles. Issue 18 (cluster lock and deploy skeleton, split from 5) is proposed, pending the user's approval.
+Issue numbers are planning numbers. `docs/architecture.md` maps them to titles. Issue 18 (cluster lock and deploy skeleton, split from 5) was approved and created as #18.
 
 ## Consequences
 

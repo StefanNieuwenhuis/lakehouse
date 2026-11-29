@@ -153,7 +153,7 @@ The top-level `Makefile` only includes one file per area (ADR-0006):
 | `mk/cluster.mk` | platform-engineer | `cluster-up`, `cluster-down`, `verify-etcd-encryption` |
 | `mk/deploy.mk` | platform-engineer | `secrets`, `secrets-verify`, `deploy`, `undeploy`, `bootstrap` |
 
-**Cluster lock.** `scripts/cluster-lock.sh` (platform-engineer) is a host-wide file lock, shared by all worktrees. It is re-entrant within one make run, and a stale lock is taken over after a timeout (default 30 minutes). `secrets` (apply), `deploy`, `undeploy`, `bootstrap` and `smoke-phase1` all take it.
+**Cluster lock.** `scripts/cluster-lock.sh` (platform-engineer) is a host-wide file lock, shared by all worktrees. It is re-entrant within one make run, and a stale lock is taken over after a timeout (default 30 minutes). `secrets` (apply), `deploy`, `undeploy`, `bootstrap` and every `smoke-phase*` target take it.
 
 **Hook rules** (`.claude/hooks/block_destructive.py`, test-engineer):
 
@@ -166,6 +166,15 @@ The top-level `Makefile` only includes one file per area (ADR-0006):
 
 - The orchestrator owns the process docs: `docs/adr/`, `docs/architecture.md`, `docs/conventions.yaml`, `CLAUDE.md`, `README.md` and `.claude/agents/`. They are not code. The orchestrator can own issues (`agent:orchestrator`). The main session commits, pushes and opens PRs for those issues.
 - test-engineer owns `.claude/hooks/` and `.claude/settings.json`. platform-engineer owns `scripts/`.
+- Other single-owner paths (ADR-0006, amended by issue #20):
+
+| Path | Owner |
+|---|---|
+| `tools/` (for example `tools/board.sh`) | test-engineer |
+| `graphify-out/`, `.gitattributes` | test-engineer |
+| `.claude/commands/` | orchestrator |
+
+- The project board is [project 5](https://github.com/users/StefanNieuwenhuis/projects/5). Agents change it only through `tools/board.sh` (see CLAUDE.md, "Board").
 - Any PR that touches `.claude/` or `CLAUDE.md` gets the label **`needs-human-read`**, and the user reviews it in full before it can merge.
 - A hook or settings change always ships in **its own small PR** labelled `needs-human-read`, never in the same PR as the work that needs it. An agent never edits `.claude/settings.json` or `.claude/hooks/` in a PR that benefits from the change.
 
@@ -203,5 +212,4 @@ Each phase ends with a gate: `make smoke-phaseN` passes against a freshly deploy
 - ADR-0002 and ADR-0005 were confirmed by the object-store spike (#3) on 2026-11-28. ADR-0005 now carries client conditions for PyIceberg (one worker, deletes through Lakekeeper). The one-worker condition lifts only when [apache/iceberg-python#4414](https://github.com/apache/iceberg-python/issues/4414) (the gating issue) is fixed in a released PyIceberg version that we pin, and 10 consecutive clean round trips pass at default workers (two `make smoke-phase1` runs). The related [#3896](https://github.com/apache/iceberg-python/issues/3896) is closed by the merged PR #4405, which isn't in a release yet and isn't enough on its own. ADR-0006 was amended for the 5x smoke round trip.
 - With Docker Desktop at 28 GB, the `spike` profile (4 GiB) and `dev` (24 GiB) can't run together. The spike run is finished and profile `spike` has been deleted (see the spike #3 result).
 - Ports in the network policy matrix marked "verify" (CNPG webhook and status port, Lakekeeper and SeaweedFS ports, the minikube apiserver port) are confirmed in issue 17.
-- Splitting the cluster lock out of issue 5 into a new issue 18 is proposed, pending approval.
 - OpenBao with External Secrets Operator is deferred to the OIDC/auth phase.

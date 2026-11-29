@@ -29,7 +29,10 @@ Each listed path has exactly one owning agent, defined in `.claude/agents/`. Unl
 | `infra/minikube/`, `charts/`, `mk/cluster.mk`, `mk/deploy.mk`, `scripts/` | platform-engineer: cluster, Helm, networking, storage, catalog, cluster lock |
 | `pipelines/dagster/`, `pipelines/dbt/` | data-engineer: ingestion, assets, dbt models. Read-only kubectl only. |
 | `tests/smoke/`, `Makefile`, `mk/lint.mk`, `mk/helm.mk`, `mk/smoke.mk`, `.github/workflows/ci.yml`, `.claude/hooks/`, `.claude/settings.json`, `pyproject.toml`, `uv.lock` | test-engineer |
+| `tools/` | test-engineer |
+| `graphify-out/`, `.gitattributes` | test-engineer |
 | `docs/adr/`, `docs/architecture.md`, `docs/conventions.yaml`, `CLAUDE.md`, `README.md`, `.claude/agents/` (except `orchestrator.md` and `reviewer.md`, which only Stefan changes) | orchestrator: plans, ADRs, issues and process docs; never code, no git writes |
+| `.claude/commands/` | orchestrator |
 | PR reviews | reviewer: read-only; posts a `Verdict:` and a 5-line summary |
 
 Namespaces: one per layer, all prefixed `lh-` (`lh-storage`, `lh-catalog`, `lh-ops`, later `lh-compute`, `lh-orchestration`, `lh-ai`; [ADR-0006](docs/adr/0006-namespace-minikube-sizing-and-smoke-job.md)). Cross-namespace addresses always use the full DNS name `<svc>.<ns>.svc.cluster.local`. `dev` is only the minikube profile name, not a namespace.
@@ -44,7 +47,29 @@ Namespaces: one per layer, all prefixed `lh-` (`lh-storage`, `lh-catalog`, `lh-o
 - Architectural choices need an ADR (`docs/adr/NNNN-short-title.md`). If no ADR covers a decision, ask; don't decide on your own.
 - Any PR touching `.claude/` or `CLAUDE.md` gets the label `needs-human-read`, and the user reads it in full.
 - Changes to `.claude/settings.json` or `.claude/hooks/` always ship alone, in their own small PR labelled `needs-human-read`. An agent never makes them in a PR that benefits from the change.
+- Rebase before every push: the main session and `/implement` start every push with `git fetch && git rebase origin/main`, and resolve any conflicts before `git push`. This keeps PRs from conflicting with `main` and causing extra review rounds.
 - Never push to `main`, and never merge PRs. The user decides.
+
+## Board
+
+The project board is GitHub project 5: <https://github.com/users/StefanNieuwenhuis/projects/5>.
+
+Status flow: `Todo → Ready → In progress → In review → Done`, plus `Blocked`.
+
+- `/plan`: the orchestrator adds each new issue with `tools/board.sh add <n> --wave <W> --agent <A>`.
+- `/implement`: moves the issue to `In progress` at the start, to `In review` once the PR is open, and to `Blocked` (with an issue comment saying why) when stuck.
+- `Done` is set by the built-in project workflows (item closed, PR merged), never by agents.
+
+Agents change the board only through tools/board.sh. One-time board setup is done by Stefan.
+
+## Tooling: graphify
+
+graphify builds a knowledge graph of the repository: nodes, edges and communities across files. Agents use it to find where things live without grepping raw files.
+
+- **Output:** `graphify-out/`. Only `graphify-out/GRAPH_REPORT.md`, `graphify-out/graph.html` and `graphify-out/graph.json` are committed; `.gitignore` ignores everything else in `graphify-out/` (#28).
+- **When to use it:** when `graphify-out/graph.json` exists, run `graphify query "<question>"` before your first grep, search or source-file read for a codebase question. Read raw files only for lines the graph or an earlier read has already located.
+- **Regenerate:** run `graphify update .` after code changes (AST only, no API cost; used in #28 and #30). It rewrites `graph.json` whole, so a large `graph.json` diff in a PR is expected and is not churn.
+- **Merge driver:** `.gitattributes` declares `graphify-out/graph.json merge=graphify` (#28). The driver itself is not in any committed file. It is set in the local `.git/config` of the main clone (not in the global or system config), so all worktrees share it: `merge.graphify.name` is `graphify graph.json union merge`, and `merge.graphify.driver` runs graphify's Python from its `uv tool` install with `-m graphify merge-driver %O %A %B`. A fresh clone has no driver until those two keys are set, and git then falls back to a normal text merge of `graph.json`. Rerun `graphify update .` after any such merge.
 
 ## Guardrails (`.claude/settings.json`, `.claude/hooks/`)
 
