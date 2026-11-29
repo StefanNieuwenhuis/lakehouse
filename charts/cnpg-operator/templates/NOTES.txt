@@ -1,0 +1,5 @@
+CloudNativePG operator {{ index .Values "cloudnative-pg" "image" "tag" }} is installed in {{ .Release.Namespace }}.
+It watches: {{ index .Values "cloudnative-pg" "config" "data" "WATCH_NAMESPACE" }}.
+Check it with:
+  kubectl -n {{ .Release.Namespace }} get deploy
+  kubectl get crd | grep cnpg
