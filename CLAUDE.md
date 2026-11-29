@@ -47,7 +47,7 @@ Namespaces: one per layer, all prefixed `lh-` (`lh-storage`, `lh-catalog`, `lh-o
 - Architectural choices need an ADR (`docs/adr/NNNN-short-title.md`). If no ADR covers a decision, ask; don't decide on your own.
 - Any PR touching `.claude/` or `CLAUDE.md` gets the label `needs-human-read`, and the user reads it in full.
 - Changes to `.claude/settings.json` or `.claude/hooks/` always ship alone, in their own small PR labelled `needs-human-read`. An agent never makes them in a PR that benefits from the change.
-- Rebase before every push: the main session and `/implement` start every push with `git fetch && git rebase origin/main`, and resolve any conflicts before `git push`. This keeps PRs from conflicting with `main` and causing extra review rounds.
+- Rebase before every push: the main session and `/implement` start every push with `git fetch && git rebase origin/main`, and resolve any conflicts before `git push`. If the branch is already pushed, push with `git push --force-with-lease`. This keeps PRs from conflicting with `main` and causing extra review rounds.
 - Never push to `main`, and never merge PRs. The user decides.
 
 ## Board
