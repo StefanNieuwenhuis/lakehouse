@@ -14,17 +14,21 @@
 #   secrets    install the pinned sops, age and age-keygen into $(TOOLS_DIR)
 #              (check-sops, check-age; #50, #54), take the cluster lock,
 #              ensure the age key and .env.dev.sops, and apply each value only to the namespaces that consume it
-#              (scripts/secrets.sh, ADR-0005).
+#              (scripts/secrets.sh, ADR-0005). `make secrets ROTATE=s3`
+#              also applies a manually rotated S3 key pair (#66).
 #   secrets-verify  install the same pinned tools, take the cluster lock
 #              and print, per Secret key, the
 #              sha256 of the in-cluster and the file value and whether they
 #              match. Never prints a value.
-#   bootstrap  take the cluster lock and `helm upgrade --install` release
+#   bootstrap  install the pinned jq (check-jq, #66), take the cluster lock
+#              and `helm upgrade --install` release
 #              lakekeeper-bootstrap (charts/lakekeeper-bootstrap) in
 #              lh-catalog. Each run creates the Job
 #              lakekeeper-bootstrap-<revision>, which creates bucket
 #              lakehouse, runs Lakekeeper's server bootstrap and creates
-#              warehouse lakehouse, each only if missing (#11). Waits until
+#              warehouse lakehouse, each only if missing (#11); for an
+#              existing warehouse it pushes the current S3 key pair as its
+#              storage credential (#66). Waits until
 #              the Job completes or fails, always prints its logs, and exits
 #              non-zero if it failed. `deploy` runs it last, under its lock.
 #   storage-check  take the cluster lock and run the seaweedfs chart's helm
@@ -38,6 +42,12 @@
 #              runs `select 1` and prints the encoding of database lakekeeper.
 #              Prints the Pod log even when the test fails, then exits with
 #              the test's status.
+#
+# ROTATE (#66, ADR-0005 amendment "Manual S3 key rotation"): only `secrets`
+# accepts it, and only the value s3 (`make secrets ROTATE=s3`). Every other
+# target here refuses a non-empty ROTATE before it installs tools, takes the
+# lock or applies anything (prerequisite no-rotate). An empty ROTATE, what
+# make passes when it is unset, counts as unset.
 #
 # Cluster lock: every target here runs through `scripts/cluster-lock.sh with`,
 # a host-wide lock shared by all worktrees. Nested targets (`deploy` running
@@ -102,6 +112,12 @@ esac; \
 case "$$ns" in *[![:lower:]]*) echo "ERROR: bad namespace '$$ns' in '$$pair' (want [a-z]+)" >&2; exit 1 ;; esac
 endef
 
+# ROTATE guards. $(error) stops make before the target's recipe runs, and
+# make itself prints the value, so no shell quoting is involved.
+ROTATE_STEPS := For the rotation steps see docs/adr/0005-secrets-catalog-auth-and-storage-credentials.md, amendment "Manual S3 key rotation"
+NO_ROTATE = $(if $(strip $(ROTATE)),$(error ROTATE=$(ROTATE) is valid only on `make secrets` (as ROTATE=s3), not on `make $(1)`. Nothing was applied. $(ROTATE_STEPS)))
+ROTATE_S3_ONLY = $(if $(filter-out s3,$(strip $(ROTATE))),$(error ROTATE=$(ROTATE) is not supported: `make secrets` accepts only ROTATE=s3. Nothing was applied. $(ROTATE_STEPS)))
+
 REQUIRE_LOCK = @$(CLUSTER_LOCK) held || { echo "ERROR: $@ is internal; run it through its public target, which takes the cluster lock" >&2; exit 1; }
 
 # scripts/secrets.sh gets the pinned sops/age versions (infra/minikube/versions.mk)
@@ -117,32 +133,43 @@ SECRETS_ENV = SOPS_VERSION="$(SOPS_VERSION)" AGE_VERSION="$(AGE_VERSION)" \
 .PHONY: secrets secrets-verify deploy undeploy bootstrap secrets-locked secrets-verify-locked deploy-locked undeploy-locked bootstrap-locked
 .PHONY: storage-check storage-check-locked
 .PHONY: postgres-check postgres-check-locked
+.PHONY: no-rotate rotate-s3-only
+
+# First prerequisite of the targets here: fail before tools are installed,
+# the lock is taken or anything is applied.
+no-rotate:
+	$(call NO_ROTATE,$(or $(filter-out no-rotate,$(MAKECMDGOALS)),<target>))
+	@:
+
+rotate-s3-only:
+	$(ROTATE_S3_ONLY)
+	@:
 
 ## deploy: secrets, every release in DEPLOY_RELEASES in order, then bootstrap.
-deploy:
+deploy: no-rotate
 	@$(CLUSTER_LOCK) with deploy -- $(SUBMAKE) deploy-locked
 
 ## undeploy: helm uninstall -n lh-<ns> every release, in reverse order.
-undeploy:
+undeploy: no-rotate
 	@$(CLUSTER_LOCK) with undeploy -- $(SUBMAKE) undeploy-locked
 
 ## secrets: create/extend .env.dev.sops and apply its Secrets to their lh- namespaces.
-secrets: $(SECRETS_TOOLS)
+secrets: rotate-s3-only $(SECRETS_TOOLS)
 	@$(CLUSTER_LOCK) with secrets -- $(SUBMAKE) secrets-locked
 
 ## secrets-verify: sha256 of each in-cluster Secret key vs .env.dev.sops (digests only).
-secrets-verify: $(SECRETS_TOOLS)
+secrets-verify: no-rotate $(SECRETS_TOOLS)
 	@$(CLUSTER_LOCK) with secrets-verify -- $(SUBMAKE) secrets-verify-locked
 
 ## bootstrap: idempotent Job in lh-catalog: bucket, Lakekeeper bootstrap, warehouse lakehouse.
-bootstrap:
+bootstrap: no-rotate check-jq
 	@$(CLUSTER_LOCK) with bootstrap -- $(SUBMAKE) bootstrap-locked
 
 ## postgres-check: helm test pod in lh-catalog runs `select 1` and the lakekeeper encoding check.
-postgres-check:
+postgres-check: no-rotate
 	@$(CLUSTER_LOCK) with postgres-check -- $(SUBMAKE) postgres-check-locked
 
-deploy-locked:
+deploy-locked: no-rotate
 	$(REQUIRE_LOCK)
 	@$(SUBMAKE) secrets
 	@set -eu; \
@@ -163,7 +190,7 @@ deploy-locked:
 	done
 	@$(SUBMAKE) bootstrap
 
-undeploy-locked:
+undeploy-locked: no-rotate
 	$(REQUIRE_LOCK)
 	@set -eu; \
 	if [ -z "$(strip $(DEPLOY_RELEASES))" ]; then echo "==> undeploy: no releases in DEPLOY_RELEASES yet"; fi; \
@@ -185,28 +212,30 @@ undeploy-locked:
 	  done; \
 	done
 
-secrets-locked:
+secrets-locked: rotate-s3-only
 	$(REQUIRE_LOCK)
-	@$(SECRETS_ENV) $(SECRETS_SCRIPT) apply
+	@$(SECRETS_ENV) ROTATE="$(strip $(ROTATE))" $(SECRETS_SCRIPT) apply
 
-secrets-verify-locked:
+secrets-verify-locked: no-rotate
 	$(REQUIRE_LOCK)
 	@$(SECRETS_ENV) $(SECRETS_SCRIPT) verify
 
-# The Job name comes from the release revision (`helm history`). The wait
+# The Job name comes from the release revision (`helm history -o json`, read
+# with the pinned jq that check-jq installed, #66). The wait
 # polls the Job's conditions instead of `kubectl wait`, which can wait for
 # only one of Complete and Failed. The logs are printed in every case; with
 # no pod to read (for example an image pull error) the Job's pods are listed.
 # BOOTSTRAP_RELEASE= (empty) makes bootstrap a no-op, for tests with stubs.
-bootstrap-locked:
+bootstrap-locked: no-rotate
 	$(REQUIRE_LOCK)
 	@set -eu; pair="$(strip $(BOOTSTRAP_RELEASE))"; \
 	if [ -z "$$pair" ]; then echo "==> bootstrap: BOOTSTRAP_RELEASE is empty, nothing to do"; exit 0; fi; \
 	$(SPLIT_PAIR); \
 	echo "==> bootstrap: $$rel -> lh-$$ns"; \
 	$(HELM) upgrade --install "$$rel" "charts/$$rel" -n "lh-$$ns" --reset-values --timeout 2m; \
-	rev="$$($(HELM) history "$$rel" -n "lh-$$ns" --max 1 -o json | sed -n 's/.*"revision":\([0-9][0-9]*\).*/\1/p')"; \
-	[ -n "$$rev" ] || { echo "ERROR: bootstrap: no revision for release $$rel" >&2; exit 1; }; \
+	jq="$$($(ENSURE_TOOL) jq)"; \
+	rev="$$($(HELM) history "$$rel" -n "lh-$$ns" --max 1 -o json | "$$jq" -r '.[-1].revision // empty')"; \
+	case "$$rev" in ''|*[!0-9]*) echo "ERROR: bootstrap: no revision for release $$rel" >&2; exit 1 ;; esac; \
 	job="$$rel-$$rev"; \
 	echo "==> bootstrap: waiting for job/$$job in lh-$$ns (up to $(BOOTSTRAP_TIMEOUT)s)"; \
 	state=""; t=0; \
@@ -228,15 +257,15 @@ bootstrap-locked:
 	esac
 
 ## storage-check: helm test the S3 object store (SigV4 ListBuckets, prints names only).
-storage-check:
+storage-check: no-rotate
 	@$(CLUSTER_LOCK) with storage-check -- $(SUBMAKE) storage-check-locked
 
-storage-check-locked:
+storage-check-locked: no-rotate
 	$(REQUIRE_LOCK)
 	@echo "==> storage-check: helm test seaweedfs -n lh-storage"
 	@$(HELM) test seaweedfs -n lh-storage --logs --timeout 3m
 
-postgres-check-locked:
+postgres-check-locked: no-rotate
 	$(REQUIRE_LOCK)
 	@# helm test --logs only looks in the release namespace, so the log of the
 	@# lh-catalog Pod is read with kubectl, also when the test fails. The Pod
