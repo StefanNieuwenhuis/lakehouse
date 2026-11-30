@@ -1,0 +1,40 @@
+{{- $b := .Values.bootstrap -}}
+{{- if ne (upper $b.encoding) "UTF8" -}}
+{{- fail "bootstrap.encoding must be UTF8 (Lakekeeper rejects SQL_ASCII, spike #3 C3)" -}}
+{{- end -}}
+# CNPG Cluster (ADR-0004): one instance, no superuser, one database and role
+# per consumer. Passwords only come from Secrets created by `make secrets`.
+apiVersion: postgresql.cnpg.io/v1
+kind: Cluster
+metadata:
+  name: {{ .Values.cluster.name }}
+  namespace: {{ .Values.namespace }}
+  labels:
+    {{- include "postgres.labels" . | nindent 4 }}
+spec:
+  instances: {{ .Values.cluster.instances }}
+  imageName: {{ include "postgres.image" . | quote }}
+  imagePullPolicy: {{ .Values.cluster.image.pullPolicy }}
+  enableSuperuserAccess: false
+  bootstrap:
+    initdb:
+      database: {{ $b.database }}
+      owner: {{ $b.owner }}
+      encoding: {{ $b.encoding }}
+      secret:
+        name: {{ $b.secretName }}
+  managed:
+    roles:
+      {{- range .Values.managedRoles }}
+      - name: {{ .name }}
+        ensure: present
+        login: true
+        inherit: true
+        passwordSecret:
+          name: {{ .passwordSecret }}
+      {{- end }}
+  resources:
+    {{- toYaml .Values.cluster.resources | nindent 4 }}
+  storage:
+    size: {{ .Values.cluster.storage.size }}
+    storageClass: {{ .Values.cluster.storage.storageClass }}
