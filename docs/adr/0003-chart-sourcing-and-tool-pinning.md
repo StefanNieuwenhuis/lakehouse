@@ -4,7 +4,7 @@ Date: 2026-11-28
 
 ## Status
 
-Accepted. Amended 2026-11-29 (issue #7): wrapper-chart dependencies come from official OCI registries where available (see Amendment). Amended 2026-11-29 (issue #9): the floating `postgresql:17` reference is replaced by the pinned image used by `charts/postgres` (see Amendment).
+Accepted. Amended 2026-11-29 (issue #7): wrapper-chart dependencies come from official OCI registries where available (see Amendment). Amended 2026-11-29 (issue #9): the floating `postgresql:17` reference is replaced by the pinned image used by `charts/postgres` (see Amendment). Amended 2026-11-30 (issue #10): the Lakekeeper chart comes from its HTTP repository, and the wrapper excludes the upstream helm-test Pod with a template override (see Amendment).
 
 ## Context
 
@@ -90,7 +90,7 @@ With a clean Helm config, as in CI, an HTTP-repo dependency fails `helm dependen
 | `charts/seaweedfs` | `seaweedfs` 4.55.0 | `oci://ghcr.io/seaweedfs` | `ghcr.io/seaweedfs/seaweedfs:4.55.0` | `sha256:2e12715c9a13ab6f74b9629de3a682bb8ca1c7dc20604546f56e79c07ca3dbd0` | `sha256:7fe7fcf11365b4d6cd99fae22f0d3640ac254ebdcb9979697854b0904bfe1839` |
 | `charts/cnpg-operator` | `cloudnative-pg` 0.29.2 | `oci://ghcr.io/cloudnative-pg/charts` | `ghcr.io/cloudnative-pg/charts/cloudnative-pg:0.29.2` | `sha256:3bfb3670ccb80c7f2e6bef3189c1599ad4b6d6f0a52fb745f986ac5b511d2fc0` | `sha256:c52050c47535003c38a4d5809562108d04b1c6ed077ed100d4d281a6c45f443a` |
 
-- `charts/postgres` has no upstream dependency. The Lakekeeper source is chosen under this rule in its own issue.
+- `charts/postgres` has no upstream dependency. The Lakekeeper source is chosen under this rule in its own issue (see the issue #10 amendment).
 - Pinning:
   - `Chart.yaml` pins the exact chart version, with no ranges.
   - `Chart.lock` is committed. Its `digest:` is a hash of the resolved dependency list, not of the chart content.
@@ -122,3 +122,63 @@ Raised in PR #45. The image table above listed `ghcr.io/cloudnative-pg/postgresq
 
 - The `postgresql:17` floating reference is no longer recorded. The `postgresql:18` row stays as a reference only, not used.
 - A Postgres minor bump changes the tag and both digests in the values file and amends this table.
+
+## Amendment (2026-11-30, issue #10): Lakekeeper chart source and the upstream helm-test Pod
+
+Raised in PR #55. The review noted that this ADR did not record how the Lakekeeper chart source was chosen. The wrapper chart also overrides an upstream template, which is an architectural choice that needs a record.
+
+### Lakekeeper source: decision
+
+Lakekeeper publishes no OCI artifact for its chart. Under the OCI sourcing rule above, `charts/lakekeeper` therefore depends on `lakekeeper/lakekeeper` 0.15.0 from the HTTP repository <https://lakekeeper.github.io/lakekeeper-charts>. `scripts/helm-repos.sh` registers that repository before `helm dependency build`, so `make` targets and CI work with a clean Helm config. `Chart.lock` is committed. If Lakekeeper later publishes an official OCI chart, a chart bump switches to it and drops the `helm repo add` step.
+
+### Upstream helm-test Pod: context
+
+- `lakekeeper/lakekeeper` 0.15.0 hard-codes a helm-test Pod in `templates/tests/bootstrap.yaml` (annotation `helm.sh/hook: test`, spike #3 finding C5).
+- Its image is the literal `curlimages/curl:latest`, and it sets no resources.
+- No value sets the image, and no condition disables the template. Values can't pin or remove it.
+- The plain CI render, `helm template ci charts/lakekeeper`, must contain no unpinned image. Passing `--skip-tests` in one `make` target is not enough: every other render (CI, `make helm-template`, a manual `helm template`, `helm test`) would still contain the Pod.
+- The upstream test only calls the bootstrap API. Issue #11 owns the bootstrap and its checks.
+
+### Upstream helm-test Pod: decision
+
+- The wrapper chart has `charts/lakekeeper/templates/_exclude-upstream-test.tpl`. It redefines the named template `lakekeeper/charts/lakekeeper/templates/tests/bootstrap.yaml` with a body that renders nothing:
+
+```yaml
+{{- define "lakekeeper/charts/lakekeeper/templates/tests/bootstrap.yaml" -}}
+{{- "" -}}
+{{- end -}}
+```
+
+- This relies on two Helm internals:
+  - Helm parses all template files of a chart and its subcharts into one template set, each named by its path. It parses parent-chart files after subchart files, so the parent's definition wins.
+  - Go's `text/template` keeps an earlier definition when a later `define` of the same name has an empty body. The body must therefore be non-empty (`{{- "" -}}`), not empty.
+- Verified on Helm v4.3.1, the pinned version: `helm template ci charts/lakekeeper` renders no test Pod, and every rendered image is pinned by digest.
+- The override is keyed to three names: the wrapper chart name (`lakekeeper`), the subchart directory (`charts/lakekeeper`) and the upstream file path (`templates/tests/bootstrap.yaml`). If any of them changes, the override silently stops working and the Pod returns.
+- Re-check rule: every Lakekeeper chart bump and every Helm bump must render `helm template ci charts/lakekeeper` and confirm that there is no test Pod and no unpinned image. The PR for the bump states the result.
+
+### Upstream helm-test Pod: safety net
+
+Today kube-linter (`make lint-charts`) checks only requests and limits. A returning upstream Pod fails that check only while it has no resources. If upstream adds resources but keeps `curl:latest`, nothing fails. A follow-up test-engineer issue adds a CI check that fails on any rendered image without an `@sha256` digest. Until it lands, the re-check rule above is the only guard.
+
+### Template overrides in other wrapper charts
+
+Overriding an upstream template from a wrapper chart is allowed only when:
+
+- the upstream chart offers no value to pin or disable the resource; and
+- the override file documents the upstream file, the reason and the three names it is keyed to; and
+- the same re-check rule applies on every bump of that chart and of Helm.
+
+Prefer values first, then an upstream fix. Record each new override as an amendment to this ADR.
+
+### Upstream helm-test Pod: consequences
+
+- CI and `make deploy` render and install the same manifests, with no unpinned image and no upstream test Pod.
+- `helm test lakekeeper` runs no upstream Pod. Catalog checks live in the smoke suite and in #11.
+- The wrapper depends on undocumented Helm behaviour. A Helm or chart bump can break the override without any error, which is why the re-check rule and the digest check exist.
+
+### Upstream helm-test Pod: alternatives considered
+
+- **Upstream PR to make the test image configurable (or the test optional).** Preferred long-term. Not available for 0.15.0, and #10 can't wait for an upstream release. Once upstream ships it, the wrapper sets the value and removes `_exclude-upstream-test.tpl`.
+- **Helm post-renderer that drops the Pod.** Rejected for now: `helm template ci charts/lakekeeper` without the post-renderer would still render the Pod, so every render path (CI, `make`, manual) would need the extra flag and the plugin or binary. That is the same gap as `--skip-tests`, with more tooling.
+- **Vendoring (copying) the upstream chart and deleting the file.** Rejected for the same reasons as vendoring in general (see Alternatives considered above): hard to upgrade and diff, and it gives up the pinned dependency plus `Chart.lock`.
+- **`--skip-tests` in the `make` targets only.** Rejected: the plain render, which CI and reviewers use, would still contain `curl:latest`.
