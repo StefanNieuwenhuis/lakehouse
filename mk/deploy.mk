@@ -5,12 +5,16 @@
 #   deploy     take the cluster lock, run `secrets`, install every release in
 #              DEPLOY_RELEASES in order (waiting for any DEPLOY_READY
 #              resource of a release before the next one), then run
-#              `bootstrap`. Before each release's dependency build, the HTTP
+#              `bootstrap`. Before it installs a RELEASE_VOLUMES release, it
+#              waits until no released volume of that release's namespace
+#              is left (#59). Before each release's dependency build, the HTTP
 #              chart repositories its Chart.yaml names are registered
 #              (scripts/helm-repos.sh).
 #   undeploy   take the cluster lock, then `helm uninstall -n lh-<ns>` every
 #              release in DEPLOY_RELEASES in reverse order, deleting the
-#              release's UNDEPLOY_TEST_PODS right after it.
+#              release's UNDEPLOY_TEST_PODS right after it. After a
+#              RELEASE_VOLUMES release, it waits until its PVCs and their
+#              PVs are gone (#59).
 #   secrets    install the pinned sops, age and age-keygen into $(TOOLS_DIR)
 #              (check-sops, check-age; #50, #54), take the cluster lock,
 #              ensure the age key and .env.dev.sops, and apply each value only to the namespaces that consume it
@@ -80,6 +84,23 @@ DEPLOY_READY := postgres=cluster/postgres
 # its log can be read. undeploy deletes each Pod by name, in lh-<ns> only,
 # right after its release. One <release>=<ns>/<pod> per line.
 UNDEPLOY_TEST_PODS := postgres=catalog/postgres-check
+
+# Releases whose PVCs are deleted together with the release (#59). CNPG
+# deletes the PVCs of a removed Cluster through owner references, after
+# the release's uninstall has returned. The minikube hostPath provisioner
+# reuses the path <ns>/<pvc-name> and deletes an old PV with rm -rf on that
+# path, so a new postgres-1 provisioned before the old PV is gone loses its
+# directory (recreated 0755 root, initdb "Permission denied").
+# scripts/wait-volumes.sh waits, bounded by VOLUME_WAIT_TIMEOUT seconds:
+#   undeploy  after the uninstall, until no PVC in lh-<ns> matches the
+#             selector, none is terminating, and no PV claimed from lh-<ns>
+#             is Released, Failed, being deleted or orphaned;
+#   deploy    before the install, the same without the selector (guards a
+#             deploy after an interrupted or external teardown).
+# One <release>=<pvc-label-selector> per line.
+RELEASE_VOLUMES := postgres=cnpg.io/cluster=postgres
+VOLUME_WAIT_TIMEOUT ?= 300
+WAIT_VOLUMES ?= scripts/wait-volumes.sh
 
 # Bootstrap release (#11): installed by `bootstrap`, not by the DEPLOY_RELEASES
 # loop, so `make bootstrap` can re-run it on its own. undeploy removes it
@@ -186,6 +207,12 @@ deploy-locked: no-rotate
 	for pair in $(DEPLOY_RELEASES); do \
 	  $(SPLIT_PAIR); \
 	  echo "==> deploy: $$rel -> lh-$$ns"; \
+	  for v in $(RELEASE_VOLUMES); do \
+	    if [ "$${v%%=*}" = "$$rel" ]; then \
+	      echo "==> deploy: waiting for released volumes in lh-$$ns to be gone"; \
+	      KUBECTL="$(KUBECTL)" VOLUME_WAIT_TIMEOUT="$(VOLUME_WAIT_TIMEOUT)" $(WAIT_VOLUMES) "$$ns"; \
+	    fi; \
+	  done; \
 	  if [ -f "charts/$$rel/Chart.yaml" ]; then HELM="$(HELM)" scripts/helm-repos.sh "charts/$$rel"; fi; \
 	  $(HELM) dependency build --skip-refresh "charts/$$rel"; \
 	  $(HELM) upgrade --install "$$rel" "charts/$$rel" -n "lh-$$ns" --wait --timeout 10m; \
@@ -216,6 +243,12 @@ undeploy-locked: no-rotate
 	      tns="$${t#*=}"; tns="$${tns%%/*}"; pod="$${t#*/}"; \
 	      echo "==> undeploy: test pod $$pod from lh-$$tns"; \
 	      $(KUBECTL) -n "lh-$$tns" delete pod "$$pod" --ignore-not-found --wait; \
+	    fi; \
+	  done; \
+	  for v in $(RELEASE_VOLUMES); do \
+	    if [ "$${v%%=*}" = "$$rel" ]; then \
+	      echo "==> undeploy: waiting for the volumes of $$rel in lh-$$ns to be gone"; \
+	      KUBECTL="$(KUBECTL)" VOLUME_WAIT_TIMEOUT="$(VOLUME_WAIT_TIMEOUT)" $(WAIT_VOLUMES) "$$ns" "$${v#*=}"; \
 	    fi; \
 	  done; \
 	done
