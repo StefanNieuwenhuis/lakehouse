@@ -32,6 +32,7 @@
 #
 # Exits 1 on timeout and names every PVC or PV still present.
 set -euo pipefail
+shopt -s inherit_errexit
 
 kubectl="${KUBECTL:-kubectl}"
 timeout="${VOLUME_WAIT_TIMEOUT:-300}"
@@ -42,21 +43,32 @@ ns="$1"
 selector="${2:-}"
 case "$ns" in ''|*[![:lower:]]*) echo "ERROR: wait-volumes: bad namespace '$ns' (want [a-z]+)" >&2; exit 2 ;; esac
 case "$timeout" in ''|*[!0-9]*) echo "ERROR: wait-volumes: VOLUME_WAIT_TIMEOUT must be whole seconds" >&2; exit 2 ;; esac
+case "$poll" in ''|*[!0-9]*) echo "ERROR: wait-volumes: VOLUME_WAIT_POLL must be whole seconds" >&2; exit 2 ;; esac
 namespace="lh-$ns"
+deadline=$((SECONDS + timeout))
+
+get_volumes() {
+  local remaining=$((deadline - SECONDS))
+  if (( remaining <= 0 )); then
+    echo "ERROR: wait-volumes: could not check volumes in $namespace within ${timeout}s" >&2
+    return 1
+  fi
+  "$kubectl" --request-timeout="${remaining}s" "$@"
+}
 
 # Print one line per PVC or PV that still blocks, as "pvc/<name> <reason>"
 # or "pv/<name> <reason>". Empty output means done.
 pending() {
   local pvcs pvs
   if [ -n "$selector" ]; then
-    "$kubectl" -n "$namespace" get pvc -l "$selector" \
+    get_volumes -n "$namespace" get pvc -l "$selector" \
       -o jsonpath='{range .items[*]}{"pvc/"}{.metadata.name}{" matches '"$selector"'\n"}{end}'
   fi
   # <name> <uid> <deletionTimestamp>
-  pvcs="$("$kubectl" -n "$namespace" get pvc \
+  pvcs="$(get_volumes -n "$namespace" get pvc \
     -o jsonpath='{range .items[*]}{.metadata.name}{" "}{.metadata.uid}{" "}{.metadata.deletionTimestamp}{"\n"}{end}')"
   # <name> <phase> <claim-name> <claim-uid> <deletionTimestamp>
-  pvs="$("$kubectl" get pv \
+  pvs="$(get_volumes get pv \
     -o jsonpath='{range .items[?(@.spec.claimRef.namespace=="'"$namespace"'")]}{.metadata.name}{" "}{.status.phase}{" "}{.spec.claimRef.name}{" "}{.spec.claimRef.uid}{" "}{.metadata.deletionTimestamp}{"\n"}{end}')"
   printf '%s\n' "$pvcs" | awk 'NF >= 3 { print "pvc/" $1 " terminating" }'
   printf '%s\n' "$pvs" | PVCS="$pvcs" awk '
@@ -68,14 +80,17 @@ pending() {
   '
 }
 
-start=$SECONDS
+timeout_error() {
+  echo "ERROR: wait-volumes: volumes in $namespace still present after ${timeout}s:" >&2
+  printf '%s\n' "$left" | sed 's/^/  /' >&2
+  exit 1
+}
+
 while :; do
   left="$(pending)"
   [ -n "$left" ] || { echo "==> wait-volumes: no released volumes left in $namespace"; exit 0; }
-  if [ $((SECONDS - start)) -ge "$timeout" ]; then
-    echo "ERROR: wait-volumes: volumes in $namespace still present after ${timeout}s:" >&2
-    printf '%s\n' "$left" | sed 's/^/  /' >&2
-    exit 1
-  fi
-  sleep "$poll"
+  remaining=$((deadline - SECONDS))
+  if (( remaining <= 0 )); then timeout_error; fi
+  if (( poll < remaining )); then sleep "$poll"; else sleep "$remaining"; fi
+  if (( SECONDS >= deadline )); then timeout_error; fi
 done
