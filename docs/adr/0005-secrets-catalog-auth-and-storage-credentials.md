@@ -4,7 +4,7 @@ Date: 2026-11-28
 
 ## Status
 
-Accepted. Approved by the user on 2026-11-28 as "Accepted (conditional)", amended after the PR #14 review, and confirmed with client conditions by the object-store spike (issue #3) on 2026-11-28. See the amendment at the end: remote signing stays, every PyIceberg client runs with one worker until the lift rule there is met (upstream apache/iceberg-python#4414 fixed in a pinned release, plus 10 consecutive clean round trips at default workers), and deletes go through Lakekeeper.
+Accepted. Approved by the user on 2026-11-28 as "Accepted (conditional)", amended after the PR #14 review, and confirmed with client conditions by the object-store spike (issue #3) on 2026-11-28. See the amendment at the end: remote signing stays, every PyIceberg client runs with one worker until the lift rule there is met (upstream apache/iceberg-python#4414 fixed in a pinned release, plus 10 consecutive clean round trips at default workers), and deletes go through Lakekeeper. Amended on 2026-11-30 for manual S3 key rotation (#66, #67): see the second amendment at the end.
 
 The original condition was that the object-store spike (ADR-0002) confirms the write-access mechanism, remote signing through PyIceberg's `FsspecFileIO` against SeaweedFS. The secrets and auth decisions weren't affected by the condition.
 
@@ -54,7 +54,7 @@ There is one source (`.env.dev.sops`), and each value is applied only where it i
 The Lakekeeper Deployment itself doesn't mount the S3 key pair. After bootstrap, Lakekeeper reads the storage credential from Postgres. No namespace other than those listed gets a key, and later phases extend this table through an amendment.
 
 - `make deploy` runs `make secrets` first, so `make cluster-up deploy` works on a clean checkout.
-- Rotation is out of scope. Losing `.env.dev.sops` or the age key while the cluster has data is documented as destructive (Postgres and Lakekeeper would be locked out). The recovery is `minikube delete` and a fresh `make cluster-up deploy`. The user backs up the age key.
+- Rotation is out of scope, except a manual rotation of the S3 key pair (see the amendment "Manual S3 key rotation" at the end). Losing `.env.dev.sops` or the age key while the cluster has data is documented as destructive (Postgres and Lakekeeper would be locked out). The recovery is `minikube delete` and a fresh `make cluster-up deploy`. The user backs up the age key.
 
 ### Agent-leak guards
 
@@ -163,3 +163,37 @@ These apply to every PyIceberg client in this project: the Phase 1 smoke Job now
 
 - The fallback was verified: a second warehouse with remote signing disabled, PyArrowFileIO, and the key pair through `secretKeyRef`, passed 5 of 5 runs with default workers.
 - It stays the **documented fallback, used only by amendment** to this ADR. It isn't enabled because of the conditions above. Switching to it needs `remote-signing-enabled: false` on the warehouse (see "Other findings"), and extends the secret placement table with the client namespaces that would get the key pair.
+
+## Amendment (2026-11-30, #66 and #67): manual S3 key rotation
+
+Context: the PR #65 review (#11) found that the bootstrap Job stores the S3 key pair as the warehouse storage credential only when it creates the warehouse. After a key change, Lakekeeper would keep signing with the old pair, and every client request would fail with 403.
+
+### Rotation decision
+
+- **The S3 key pair can be rotated by hand. Nothing rotates it automatically.** The steps are:
+  1. the user changes the S3 key pair in `.env.dev.sops`; agents never do this;
+  2. `make secrets` applies the new pair to `lh-storage` and `lh-catalog`;
+  3. SeaweedFS is restarted, so it loads the new pair;
+  4. `make bootstrap` (or `make deploy`) pushes the new pair to the warehouse.
+- **The bootstrap Job pushes the storage credential on every run (#66).** When warehouse `lakehouse` already exists, the Job sends the current key pair to Lakekeeper's storage-credential update endpoint and logs `storage credential: synced`.
+  - The Job keeps no state. It stores no digest or other value derived from the keys, so it can't say whether the credential changed. Lakekeeper never returns a stored credential, so it can't compare either.
+  - The push is idempotent. A second `make bootstrap` passes and syncs the same pair again.
+- **Key handling in the Job (#66).** Keys reach curl only on stdin, never in argv. JSON bodies are built with jq, and the curl config escapes `\` and `"`. A key with CR, LF or another control character fails the Job, and the error names the variable, never the value. Logs never contain key material.
+- **Tests (#67).** Stubbed unit tests of the bootstrap script cover keys with special characters, the control-character check, the credential sync and the JSON parsing, without a cluster.
+
+### What rotation leaves unchanged
+
+- `make secrets` still never changes or rotates existing values on its own.
+- Rotating the Postgres `lakekeeper` password or the Lakekeeper encryption key stays out of scope. Losing `.env.dev.sops` or the age key is still destructive, and the recovery is still a fresh cluster.
+
+### Rotation consequences
+
+- A key rotation needs no cluster rebuild and no manual Lakekeeper call.
+- Every bootstrap run makes one more management API call, and Lakekeeper checks the storage again.
+- Logs can't show whether a run changed the credential, only that it was synced.
+
+### Rotation alternatives considered
+
+- **Store a sha256 digest of the key pair in a ConfigMap in `lh-catalog`, and push only when it changes.** Rejected: it needs a ServiceAccount and a Role for the Job, and care that `helm upgrade` doesn't reset the stored value, only to tell "updated" apart from "unchanged".
+- **Probe the stored credential with a request signed by Lakekeeper.** Rejected: Lakekeeper signs only requests for table locations, so the probe would be fragile.
+- **Leave rotation out of scope.** Rejected: a stale warehouse credential makes every client request fail with 403 until someone repairs it by hand or rebuilds the cluster.
