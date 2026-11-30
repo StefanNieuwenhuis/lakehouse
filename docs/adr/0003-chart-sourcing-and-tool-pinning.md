@@ -4,7 +4,7 @@ Date: 2026-11-28
 
 ## Status
 
-Accepted. Amended 2026-11-29 (issue #7): wrapper-chart dependencies come from official OCI registries where available (see Amendment).
+Accepted. Amended 2026-11-29 (issue #7): wrapper-chart dependencies come from official OCI registries where available (see Amendment). Amended 2026-11-29 (issue #9): the floating `postgresql:17` reference is replaced by the pinned image used by `charts/postgres` (see Amendment).
 
 ## Context
 
@@ -25,7 +25,7 @@ CLAUDE.md requires every chart and image version to be pinned (never `latest`) a
 |---|---|---|---|---|
 | `charts/seaweedfs` | `seaweedfs/seaweedfs` | 4.55.0 | 4.55 | `oci://ghcr.io/seaweedfs` (amended 2026-11-29; was <https://seaweedfs.github.io/seaweedfs/helm>) |
 | `charts/cnpg-operator` | `cnpg/cloudnative-pg` | 0.29.2 | 1.30.2 | `oci://ghcr.io/cloudnative-pg/charts` (amended 2026-11-29; was <https://cloudnative-pg.github.io/charts>) |
-| `charts/postgres` | none (in-repo templates for the CNPG `Cluster` and `Database` resources) | n/a | Postgres 17 (ADR-0004) | n/a |
+| `charts/postgres` | none (in-repo templates for a CNPG `Cluster`; the database comes from the `initdb` bootstrap, no `Database` resource; amended 2026-11-29, #9) | n/a | Postgres 17 (ADR-0004) | n/a |
 | `charts/lakekeeper` | `lakekeeper/lakekeeper` | 0.15.0 | 0.15.1 | <https://lakekeeper.github.io/lakekeeper-charts> |
 
 - In the Lakekeeper chart, the optional `postgresql` subchart (groundhog2k/postgres 1.6.9, default image `quay.io/lakekeeper/postgresql:15.4.0-debian-11-r45`, Bitnami-derived) is **disabled** in favour of CloudNativePG (ADR-0004). The optional `openfga` subchart (0.4.1) is **disabled**, since auth is `none` in Phase 1 (ADR-0005).
@@ -42,7 +42,7 @@ Verified 2026-11-28, all multi-arch with linux/amd64 and linux/arm64:
 | `quay.io/lakekeeper/catalog:v0.15.1` | `sha256:22dcb6044c106a962c242b70051bd226bd50c9134c763121d8713c37fe9a70ec` | `sha256:c76b758e0bd67d052c411f0d5194f1203beb24a8ce31466ca09f3be8ba58dee9` |
 | `chrislusf/seaweedfs:4.55` | `sha256:7ca46aeae2f223b37e5d91593c17ab37738eec6df6ab69b48a0487f7643342b9` | `sha256:1d857dc0ff7f0829e5f0228c7dd8d6907b4d1e7b01b553eb5c05c17c9a9a7b49` |
 | `ghcr.io/cloudnative-pg/cloudnative-pg:1.30.2` | `sha256:f96f6be3d81ec93819b443c665c575c609342fca840df90d4d87dae314a5b913` | `sha256:9be85561bd93beb1dfac8c1976562b4acb6585c9b58c0dfd5169fba8d6b85807` |
-| `ghcr.io/cloudnative-pg/postgresql:17` (floating; reference only, must be replaced by an exact minor tag in the Postgres issue) | `sha256:70664ebcfa1100361b5bdc28bbf06fdbe08db2dc4ad7bd14de33c5e05fe8ea8e` | `sha256:6604fb7b7abbb76174bc2ac2d8115ba3d8af5ca9c33ce294d966a6a038afa009` |
+| `ghcr.io/cloudnative-pg/postgresql:17.11-standard-trixie` (pinned by `charts/postgres`; verified 2026-11-29, issue #9, see Amendment; replaces the floating `postgresql:17` reference) | `sha256:b310491521ece4ec0f5a44008ac607352e96bff20883833d0acd833d80d26c5b` | `sha256:140e1473bd6e2fd19ea392b11a136f1b70f0cffff5b97529fce0b7a6c0da1986` |
 | `ghcr.io/cloudnative-pg/postgresql:18` (floating; reference only, not used) | `sha256:899d3ed526b659d77935dde0e6bf2d69dbbf17d3d8c6486ca8cfd04bd3c18533` | `sha256:63079eb3fcef08657344d06c477c20d6c8737e0e315caf5576948a6a6e96fa73` |
 
 ### Tools
@@ -101,3 +101,24 @@ With a clean Helm config, as in CI, an HTTP-repo dependency fails `helm dependen
 
 - `make` targets and CI build dependencies without `helm repo add` for OCI-sourced charts.
 - Chart content integrity rests on the version tag plus manual digest checks, not on Helm enforcement. A chart bump records the new OCI manifest digest in this amendment.
+
+## Amendment (2026-11-29, issue #9): pinned Postgres image
+
+Raised in PR #45. The image table above listed `ghcr.io/cloudnative-pg/postgresql:17` as a floating reference, to be replaced by an exact minor tag in the Postgres issue.
+
+### Postgres image: decision
+
+- The floating `ghcr.io/cloudnative-pg/postgresql:17` row is replaced by the pinned image used by `charts/postgres`, verified 2026-11-29:
+
+| Image | Index digest | linux/arm64 digest |
+|---|---|---|
+| `ghcr.io/cloudnative-pg/postgresql:17.11-standard-trixie` | `sha256:b310491521ece4ec0f5a44008ac607352e96bff20883833d0acd833d80d26c5b` | `sha256:140e1473bd6e2fd19ea392b11a136f1b70f0cffff5b97529fce0b7a6c0da1986` |
+
+- The `standard` flavour (Debian trixie) is the CNPG-recommended image for PostgreSQL 17.
+- The same image runs the `helm test` check Pod (`psql`).
+- `charts/postgres` templates a CNPG `Cluster` only. The database comes from the `initdb` bootstrap; there is no CNPG `Database` resource.
+
+### Postgres image: consequences
+
+- The `postgresql:17` floating reference is no longer recorded. The `postgresql:18` row stays as a reference only, not used.
+- A Postgres minor bump changes the tag and both digests in the values file and amends this table.
