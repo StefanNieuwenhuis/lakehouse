@@ -1,0 +1,6 @@
+dependencies:
+- name: lakekeeper
+  repository: https://lakekeeper.github.io/lakekeeper-charts
+  version: 0.15.0
+digest: sha256:809cda57171f457ce657a93591626d2577cd8a769bbe4da4d848567545790ba4
+generated: "2026-11-30T09:31:20.096101+01:00"
