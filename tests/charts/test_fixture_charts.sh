@@ -90,6 +90,11 @@ expect image_unpinned_in_helm_test_pod_fails_lint_charts_policy policy broken-im
   'ci-test-connection /v1, Kind=Pod) The container "curl" is using an invalid container image, "curlimages/curl:latest"' \
   "check: image-pinned-by-digest" \
   "found 1 lint errors"
+expect image_volume_tag_only_is_schema_valid template broken-image-volume-tag-only pass \
+  "Valid: 1, Invalid: 0"
+expect image_volume_tag_only_fails_lint_charts_policy policy broken-image-volume-tag-only fail \
+  'Pod ci-image-volume volume "tool" has an invalid image volume reference, "busybox:1.37.0"' \
+  "check: image-pinned-by-digest"
 
 # AC: an unknown field on a CRD-backed resource fails kubeconform, using the
 # schema from the pinned datreeio CRDs-catalog.
