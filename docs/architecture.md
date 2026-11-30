@@ -2,7 +2,7 @@
 
 This document describes the target architecture of the local lakehouse, its components, how they connect, and the delivery phases with their gates. The decisions behind it are in [`docs/adr/`](adr/).
 
-Last updated: 2026-11-28 (Phase 1 planning, amended after the PR #14 review, after spike #3, and for the naming conventions in ADR-0007).
+Last updated: 2026-11-30 (Phase 1 planning, amended after the PR #14 review, after spike #3, for the naming conventions in ADR-0007, and for the Phase 1 follow-up issues in the waves table, #61).
 
 ## Overview
 
@@ -190,8 +190,8 @@ At most **three agents** work at the same time. A wave starts when the issues it
 | 1d | 19 board tooling; 26 naming checks, Markdown lint, issue forms; 23 guardrail wording after 13 | 26 needs 25. 23 needs 13 |
 | 2 | 6 secrets (SOPS); 8 CNPG operator; 16 gitleaks | 6 needs 5, 15 and 18 |
 | 3 | 7 SeaweedFS chart; 9 Postgres cluster; 20 board process docs | 20 needs 19 |
-| 4 | 10 Lakekeeper; 12 smoke gate (in development) | |
-| 5 | 11 bootstrap, then 12's gate run and PR | |
+| 4 | 10 Lakekeeper; 12 smoke gate (in development); 46 `DEPLOY_READY` wait-loop test; 47 `postgres-check` Pod cleanup on undeploy | 46 and 47 need 9 |
+| 5 | 11 bootstrap, then 12's gate run and PR; 51 reset release values on deploy; 58 image digest pin check; 59 deploy straight after undeploy (minikube hostPath); 60 `UNDEPLOY_TEST_PODS` loop test | 58 needs 10 and 53. 59 and 60 need 47 |
 | 6 | 17 NetworkPolicies | Needs 11 and 12. The gate runs again with policies on |
 
 ## Phases and gates
