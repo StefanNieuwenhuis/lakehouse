@@ -6,13 +6,22 @@
 # Steps, each idempotent (files/bootstrap.sh):
 #   1. create S3 bucket `bucket` on SeaweedFS if it is missing;
 #   2. run Lakekeeper's server bootstrap if the server isn't bootstrapped;
-#   3. create warehouse `warehouse.name` if it is missing, then check that its
-#      storage and delete profile match the settings below.
+#   3. create warehouse `warehouse.name` if it is missing, or else push the
+#      current S3 key pair to it as its storage credential (#66), then check
+#      that its storage and delete profile match the settings below.
 
 # ADR-0003: curl 8.17.0 pinned by tag and index digest (the same image the
 # charts/lakekeeper README uses for its health check). curl signs the S3
 # requests itself (--aws-sigv4), so no extra S3 CLI is needed.
+# linux/arm64 variant (docker buildx imagetools inspect, #66):
+# sha256:1501f7cbeae5e1669b57df757eae2ffa1530e143d957c46e2a60e37da93c7bf7.
 image: "curlimages/curl:8.17.0@sha256:935d9100e9ba842cdb060de42472c7ca90cfe9a7c96e4dacb55e79e560b3ff40"
+# ADR-0003 / #66: the official jq image, 1.8.2 (the same version as
+# JQ_VERSION in mk/lint.mk), pinned by tag and index digest. Its linux/arm64
+# variant (docker buildx imagetools inspect):
+# sha256:c2251d5642c7b55fbf8cc367f8741235c4b486928b76f4e94e257199d069a345.
+# An initContainer copies /jq into the emptyDir the bootstrap container uses.
+jqImage: "ghcr.io/jqlang/jq:1.8.2@sha256:b9c68867e5766576263a222e91db3de422d802069c7af70440e667a95344e486"
 imagePullPolicy: IfNotPresent
 
 # Lakekeeper (charts/lakekeeper): management API at <url>/management.
@@ -47,7 +56,9 @@ job:
   backoffLimit: 0
   activeDeadlineSeconds: 300
 
-# ADR-0006 / issue #11: at most 0.25 CPU / 256 MiB.
+# ADR-0006 / issues #11, #66: the Job's total, all three containers summed,
+# is at most 0.25 CPU / 256 MiB. Here: limits 200m / 128Mi in total.
+# The bootstrap container:
 resources:
   requests:
     cpu: 50m
@@ -55,3 +66,11 @@ resources:
   limits:
     cpu: 100m
     memory: 64Mi
+# Each of the two initContainers (stage-cp, jq); they only copy files.
+initResources:
+  requests:
+    cpu: 10m
+    memory: 16Mi
+  limits:
+    cpu: 50m
+    memory: 32Mi

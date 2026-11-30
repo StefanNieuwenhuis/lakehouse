@@ -6,6 +6,13 @@
 # and prints its logs itself, also when it fails.
 # The S3 key pair comes only from the lh-catalog Secret
 # {{ .Values.s3.credentialsSecret }}, by secretKeyRef (ADR-0005).
+#
+# jq (#66): the official jq image is FROM scratch and holds only /jq, so it
+# has no shell or cp to copy itself. Two initContainers put it into the
+# emptyDir `tools`, from pinned images only (nothing is downloaded):
+#   1. stage-cp (curl image) copies its busybox and the musl loader there;
+#   2. jq (jq image) runs that busybox through the loader to copy /jq there.
+# The bootstrap container then runs /tools/jq ($JQ), read-only.
 apiVersion: batch/v1
 kind: Job
 metadata:
@@ -35,6 +42,35 @@ spec:
         runAsGroup: 101
         seccompProfile:
           type: RuntimeDefault
+      initContainers:
+        - name: stage-cp
+          image: {{ .Values.image | quote }}
+          imagePullPolicy: {{ .Values.imagePullPolicy }}
+          command: ["/bin/sh", "-c", "cp /bin/busybox /tools/busybox && cp /lib/ld-musl-*.so.1 /tools/ld.so"]
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: tools
+              mountPath: /tools
+          resources:
+            {{- toYaml .Values.initResources | nindent 12 }}
+        - name: jq
+          image: {{ .Values.jqImage | quote }}
+          imagePullPolicy: {{ .Values.imagePullPolicy }}
+          command: ["/tools/ld.so", "/tools/busybox", "cp", "/jq", "/tools/jq"]
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: tools
+              mountPath: /tools
+          resources:
+            {{- toYaml .Values.initResources | nindent 12 }}
       containers:
         - name: bootstrap
           image: {{ .Values.image | quote }}
@@ -62,6 +98,8 @@ spec:
               value: {{ .Values.warehouse.deleteProfile | quote }}
             - name: READY_TIMEOUT
               value: {{ .Values.readyTimeoutSeconds | quote }}
+            - name: JQ
+              value: /tools/jq
             - name: AWS_ACCESS_KEY_ID
               valueFrom:
                 secretKeyRef:
@@ -78,6 +116,9 @@ spec:
               readOnly: true
             - name: tmp
               mountPath: /tmp
+            - name: tools
+              mountPath: /tools
+              readOnly: true
           resources:
             {{- toYaml .Values.resources | nindent 12 }}
       volumes:
@@ -87,3 +128,6 @@ spec:
         - name: tmp
           emptyDir:
             sizeLimit: 8Mi
+        - name: tools
+          emptyDir:
+            sizeLimit: 16Mi
