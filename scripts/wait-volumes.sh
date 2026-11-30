@@ -32,7 +32,10 @@
 #
 # Exits 1 on timeout and names every PVC or PV still present.
 set -euo pipefail
-shopt -s inherit_errexit
+# inherit_errexit needs bash 4.4+; macOS /bin/bash is 3.2 (#77). Enable it
+# where it exists, but do not rely on it: pending() and the main loop check
+# every command substitution's status explicitly.
+shopt -s inherit_errexit 2>/dev/null || true
 
 kubectl="${KUBECTL:-kubectl}"
 timeout="${VOLUME_WAIT_TIMEOUT:-300}"
@@ -62,15 +65,15 @@ pending() {
   local pvcs pvs
   if [ -n "$selector" ]; then
     get_volumes -n "$namespace" get pvc -l "$selector" \
-      -o jsonpath='{range .items[*]}{"pvc/"}{.metadata.name}{" matches '"$selector"'\n"}{end}'
+      -o jsonpath='{range .items[*]}{"pvc/"}{.metadata.name}{" matches '"$selector"'\n"}{end}' || return 1
   fi
   # <name> <uid> <deletionTimestamp>
   pvcs="$(get_volumes -n "$namespace" get pvc \
-    -o jsonpath='{range .items[*]}{.metadata.name}{" "}{.metadata.uid}{" "}{.metadata.deletionTimestamp}{"\n"}{end}')"
+    -o jsonpath='{range .items[*]}{.metadata.name}{" "}{.metadata.uid}{" "}{.metadata.deletionTimestamp}{"\n"}{end}')" || return 1
   # <name> <phase> <claim-name> <claim-uid> <deletionTimestamp>
   pvs="$(get_volumes get pv \
-    -o jsonpath='{range .items[?(@.spec.claimRef.namespace=="'"$namespace"'")]}{.metadata.name}{" "}{.status.phase}{" "}{.spec.claimRef.name}{" "}{.spec.claimRef.uid}{" "}{.metadata.deletionTimestamp}{"\n"}{end}')"
-  printf '%s\n' "$pvcs" | awk 'NF >= 3 { print "pvc/" $1 " terminating" }'
+    -o jsonpath='{range .items[?(@.spec.claimRef.namespace=="'"$namespace"'")]}{.metadata.name}{" "}{.status.phase}{" "}{.spec.claimRef.name}{" "}{.spec.claimRef.uid}{" "}{.metadata.deletionTimestamp}{"\n"}{end}')" || return 1
+  printf '%s\n' "$pvcs" | awk 'NF >= 3 { print "pvc/" $1 " terminating" }' || return 1
   printf '%s\n' "$pvs" | PVCS="$pvcs" awk '
     BEGIN { n = split(ENVIRON["PVCS"], lines, "\n"); for (i = 1; i <= n; i++) { split(lines[i], f, " "); if (f[2] != "") live[f[2]] = 1 } }
     NF == 0 { next }
@@ -87,7 +90,9 @@ timeout_error() {
 }
 
 while :; do
-  left="$(set -e; pending)"
+  # pending runs in a `||` context, where errexit is off; it returns 1 on any
+  # failed kubectl call, so check its status here.
+  left="$(pending)" || exit 1
   [ -n "$left" ] || { echo "==> wait-volumes: no released volumes left in $namespace"; exit 0; }
   remaining=$((deadline - SECONDS))
   if (( remaining <= 0 )); then timeout_error; fi
