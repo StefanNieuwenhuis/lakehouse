@@ -53,19 +53,17 @@ The warehouse settings (ADR-0005 and its spike #3 amendment):
   | `ghcr.io/jqlang/jq:1.8.2` | `sha256:b9c68867e5766576263a222e91db3de422d802069c7af70440e667a95344e486` | `sha256:c2251d5642c7b55fbf8cc367f8741235c4b486928b76f4e94e257199d069a345` |
 
   curl does both the S3 calls and the management API calls.
-- jq: the official jq image is `FROM scratch` with only `/jq`, so it has no
-  shell or `cp`. Two initContainers copy it into the emptyDir `tools`:
-  `stage-cp` (curl image) copies its busybox and musl loader there, then `jq`
-  (jq image) runs that busybox through the loader to copy `/jq` there. The
-  bootstrap container runs `/tools/jq` from a read-only mount. Nothing is
-  downloaded at runtime.
+- jq: the official jq image is `FROM scratch` with only `/jq`. It is mounted
+  read-only at `/tools` as a Kubernetes image volume (`volumes[].image`, on by
+  default since Kubernetes 1.35, containerd 2.1+; the cluster runs v1.36 with
+  containerd 2.3), and the bootstrap container runs `/tools/jq`. No
+  initContainer, nothing is copied or downloaded at runtime.
 - The Job is named `lakekeeper-bootstrap-<revision>`. Every
   `helm upgrade --install` creates a new one, and Helm deletes the Job of the
   previous revision. `make bootstrap` waits for it, always prints its logs and
   fails if the Job fails. `backoffLimit: 0`, `activeDeadlineSeconds: 300`.
-- Resources: bootstrap container requests 50m / 32Mi, limits 100m / 64Mi;
-  each initContainer requests 10m / 16Mi, limits 50m / 32Mi. Summed limits
-  200m / 128Mi (issues #11 and #66 allow at most 250m / 256Mi).
+- Resources: the bootstrap container requests 50m / 32Mi, limits 100m / 64Mi
+  (issues #11 and #66 allow at most 250m / 256Mi).
 - The S3 key pair comes only from Secret `s3-credentials` in `lh-catalog`
   (keys `access-key-id`, `secret-access-key`), by `secretKeyRef`. The script
   never puts the keys in argv and never prints them: jq reads them from its

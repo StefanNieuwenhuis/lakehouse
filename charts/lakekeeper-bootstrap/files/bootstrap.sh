@@ -10,8 +10,8 @@
 # A step that has nothing to do prints "already exists".
 #
 # JSON: every request body is built with `jq -n` (--arg for plain values)
-# and every response is parsed with jq. $JQ is the pinned binary the Job's
-# initContainer copied from the official jq image; nothing is downloaded at
+# and every response is parsed with jq. $JQ is the pinned binary from the
+# official jq image, mounted as an image volume; nothing is downloaded at
 # runtime.
 #
 # Credentials: AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY come from the
@@ -52,7 +52,7 @@ redact() {
          print }' "$1"
 }
 
-[ -x "$JQ" ] || fail "jq not found at $JQ (the jq initContainer copies it there)"
+[ -x "$JQ" ] || fail "jq not found at $JQ (the jq image volume is mounted there)"
 
 # A key with CR, LF or another control character can't go on one curl config
 # line safely, so it fails here, before any request. The message names the

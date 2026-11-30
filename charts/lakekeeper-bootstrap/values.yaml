@@ -20,7 +20,8 @@ image: "curlimages/curl:8.17.0@sha256:935d9100e9ba842cdb060de42472c7ca90cfe9a7c9
 # JQ_VERSION in mk/lint.mk), pinned by tag and index digest. Its linux/arm64
 # variant (docker buildx imagetools inspect):
 # sha256:c2251d5642c7b55fbf8cc367f8741235c4b486928b76f4e94e257199d069a345.
-# An initContainer copies /jq into the emptyDir the bootstrap container uses.
+# Mounted read-only at /tools as an image volume; the bootstrap container
+# runs /tools/jq.
 jqImage: "ghcr.io/jqlang/jq:1.8.2@sha256:b9c68867e5766576263a222e91db3de422d802069c7af70440e667a95344e486"
 imagePullPolicy: IfNotPresent
 
@@ -56,9 +57,8 @@ job:
   backoffLimit: 0
   activeDeadlineSeconds: 300
 
-# ADR-0006 / issues #11, #66: the Job's total, all three containers summed,
-# is at most 0.25 CPU / 256 MiB. Here: limits 200m / 128Mi in total.
-# The bootstrap container:
+# ADR-0006 / issues #11, #66: the Job's total, all containers summed,
+# is at most 0.25 CPU / 256 MiB. Here: limits 100m / 64Mi, one container.
 resources:
   requests:
     cpu: 50m
@@ -66,11 +66,3 @@ resources:
   limits:
     cpu: 100m
     memory: 64Mi
-# Each of the two initContainers (stage-cp, jq); they only copy files.
-initResources:
-  requests:
-    cpu: 10m
-    memory: 16Mi
-  limits:
-    cpu: 50m
-    memory: 32Mi
