@@ -94,5 +94,33 @@ expect crd_fallback_is_crd_only_non_crd_still_strict_helm_template template brok
   "/${K8S_SCHEMAS_SHA:-}/v${KUBERNETES_VERSION:-}-standalone-strict/configmap-v1.json" \
   "Summary: 1 resource found in 1 file - Valid: 1, Invalid: 0, Errors: 0, Skipped: 0"
 
+# AC (#53): a chart with an HTTP(S) dependency repo passes helm-template with a
+# clean Helm config, as in CI, because chart_check.sh registers the repo itself
+# before helm dependency build. The fixture is copied to a temp dir, so the
+# build leaves no Chart.lock or charts/*.tgz in the repo. HELM_CONFIG_HOME,
+# HELM_CACHE_HOME and HELM_DATA_HOME point at empty temp dirs, so no repo in
+# the host's Helm config can help, and none is added to it.
+http_dependency_with_clean_helm_config() {
+  local work rc=0
+  work="$(mktemp -d)"
+  mkdir -p "$work/config" "$work/cache" "$work/data" "$work/fixtures"
+  cp -R "$FIXTURES_DIR/http-dependency" "$work/fixtures/"
+  # Subshell: the Helm homes and FIXTURES_DIR change only for this case.
+  (
+    export HELM_CONFIG_HOME="$work/config" HELM_CACHE_HOME="$work/cache" \
+      HELM_DATA_HOME="$work/data"
+    FIXTURES_DIR="$work/fixtures"
+    before="$failed"
+    expect http_repo_dependency_passes_helm_template_with_clean_helm_config \
+      template http-dependency pass \
+      "==> helm repo add lakekeeper https://lakekeeper.github.io/lakekeeper-charts" \
+      "Valid: 1, Invalid: 0, Errors: 0, Skipped: 0"
+    [ "$failed" -eq "$before" ]
+  ) || rc=1
+  rm -rf "$work"
+  if [ "$rc" -eq 0 ]; then passed=$((passed + 1)); else failed=$((failed + 1)); fi
+}
+http_dependency_with_clean_helm_config
+
 echo "==> test-charts: $passed passed, $failed failed"
 [ "$failed" -eq 0 ]

@@ -1,0 +1,120 @@
+---
+# Values for the Iceberg REST catalog (lakekeeper/lakekeeper 0.15.0), issue #10.
+# Decisions: ADR-0003 (pinning), ADR-0004 (Postgres via CNPG), ADR-0005
+# (secrets, auth none, storage credentials), ADR-0006 (lh-catalog, sizing).
+# Findings from spike #3 are marked "C1", "C4", "C5".
+#
+# Catalog endpoint for other components (#11 bootstrap, #12 smoke, #17
+# NetworkPolicies, Trino in Phase 2):
+#   http://lakekeeper.lh-catalog.svc.cluster.local:8181
+#   ClusterIP Service lakekeeper, port 8181 (name http): REST catalog at
+#   /catalog, management API at /management, health at /health. The Service
+#   exposes only this port. No Ingress, no NodePort.
+#
+# Warehouse storage profile for #11 (bootstrap): see README.md in this chart.
+#
+# Resource budget (lh-catalog quota: limits 2 CPU / 2Gi, requests 1 / 1Gi):
+#   catalog pod     limits 500m/512Mi, requests 100m/256Mi
+#   check-db init   limits 250m/128Mi, requests  50m/64Mi (catalog and Job)
+#   migration Job   limits 500m/512Mi, requests 100m/128Mi
+# Worst case during an upgrade (rolling surge pod + new migration Job + the
+# postgres-check pod): limits 1750m / 1664Mi, requests 350m / 704Mi.
+
+lakekeeper:
+  # C1: render the db-migration Job as a normal resource, not as a
+  # post-install,post-upgrade hook. With the hook, `helm --wait` deadlocks: the
+  # Deployment's check-db init container waits for a migration that only runs
+  # after the wait. The Job is named lakekeeper-db-migration-<revision>.
+  helmWait: true
+
+  catalog:
+    # ADR-0003: quay.io/lakekeeper/catalog:v0.15.1 pinned by tag and index
+    # digest. The chart composes "<repository>:<tag>", so the digest rides
+    # along in the tag. Used by the catalog, check-db and migration containers.
+    image:
+      repository: quay.io/lakekeeper/catalog
+      tag: "v0.15.1@sha256:22dcb6044c106a962c242b70051bd226bd50c9134c763121d8713c37fe9a70ec"
+      pullPolicy: IfNotPresent
+
+    replicas: 1
+
+    resources:
+      requests:
+        cpu: 100m
+        memory: 256Mi
+      limits:
+        cpu: 500m
+        memory: 512Mi
+
+    initContainers:
+      checkDb:
+        resources:
+          requests:
+            cpu: 50m
+            memory: 64Mi
+          limits:
+            cpu: 250m
+            memory: 128Mi
+
+    dbMigrations:
+      enabled: true
+      resources:
+        requests:
+          cpu: 100m
+          memory: 128Mi
+        limits:
+          cpu: 500m
+          memory: 512Mi
+
+    # ClusterIP only (ADR-0005). Port 8181 is the contract for #11, #12, #17.
+    service:
+      type: ClusterIP
+      externalPort: 8181
+
+    ingress:
+      enabled: false
+
+  # Lakekeeper doesn't call the Kubernetes API (Kubernetes auth is off).
+  serviceAccount:
+    create: true
+    automount: false
+
+  # Encryption key for the storage credentials Lakekeeper keeps in Postgres
+  # (ADR-0005). Comes only from the lh-catalog Secret created by `make secrets`;
+  # with this set, the chart renders no generated key Secret of its own.
+  secretBackend:
+    type: Postgres
+    postgres:
+      encryptionKeySecret: lakekeeper-encryption-key
+      encryptionKeySecretKey: encryption-key
+
+  # ADR-0004: the CNPG cluster in lh-storage, by full DNS name of its
+  # read-write Service. Reads go there too: with one instance, postgres-ro has
+  # no endpoints. User and password come only from the lh-catalog copy of
+  # pg-lakekeeper (secretKeyRef), never from values.
+  externalDatabase:
+    type: postgres
+    host_read: postgres-rw.lh-storage.svc.cluster.local
+    host_write: postgres-rw.lh-storage.svc.cluster.local
+    port: 5432
+    database: lakekeeper
+    userSecret: pg-lakekeeper
+    userSecretKey: username
+    passwordSecret: pg-lakekeeper
+    passwordSecretKey: password
+
+  # Auth none in Phase 1 (ADR-0005): no OIDC provider, no Kubernetes auth,
+  # authorization allow-all. OIDC and OpenFGA are out of scope (#17).
+  auth:
+    oauth2:
+      providerUri: ""
+    k8s:
+      enabled: false
+  authz:
+    backend: allowall
+
+  # ADR-0003: both optional subcharts are disabled. The postgresql subchart's
+  # image is Bitnami-derived; CNPG replaces it (ADR-0004).
+  postgresql:
+    enabled: false
+  internalOpenFGA: false

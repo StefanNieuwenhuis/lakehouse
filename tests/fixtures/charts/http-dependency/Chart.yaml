@@ -1,0 +1,20 @@
+---
+# Test fixture for make test-charts (#53). Valid chart with a dependency from
+# an HTTP(S) Helm repository. With a clean Helm config, helm dependency build
+# only works if chart_check.sh registers that repository first. The
+# dependency is the one charts/lakekeeper uses, pinned to the same version,
+# and is disabled, so only the ConfigMap below is rendered. Chart.lock is
+# committed like charts/lakekeeper's: without it, helm dependency build falls
+# back to dependency update, which needs no registered repo and so would not
+# show the clean-config failure this fixture guards against.
+apiVersion: v2
+name: http-dependency
+description: Chart with an HTTP repo dependency; helm-template must pass with a clean Helm config.
+type: application
+version: 0.1.0
+appVersion: "1.0.0"
+dependencies:
+  - name: lakekeeper
+    version: 0.15.0
+    repository: https://lakekeeper.github.io/lakekeeper-charts
+    condition: lakekeeper.enabled

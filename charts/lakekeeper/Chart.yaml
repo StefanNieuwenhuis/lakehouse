@@ -1,0 +1,18 @@
+---
+# Wrapper chart for the Iceberg REST catalog, Lakekeeper (ADR-0003, ADR-0005,
+# issue #10). Owner: platform-engineer. Installed by `make deploy` as release
+# lakekeeper in namespace lh-catalog.
+apiVersion: v2
+name: lakekeeper
+description: Iceberg REST catalog (Lakekeeper) in lh-catalog, backed by the CNPG Postgres in lh-storage.
+type: application
+version: 0.1.0
+# Lakekeeper version shipped by lakekeeper/lakekeeper 0.15.0.
+appVersion: "0.15.1"
+# lakekeeper/lakekeeper 0.15.0. Lakekeeper publishes no OCI chart artifact, so
+# this is the official HTTP repository (ADR-0003 amendment, #7): the targets
+# that build dependencies register it with `helm repo add` first.
+dependencies:
+  - name: lakekeeper
+    version: 0.15.0
+    repository: https://lakekeeper.github.io/lakekeeper-charts
