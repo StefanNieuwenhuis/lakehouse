@@ -313,9 +313,12 @@ test: test-python test-fixtures test-charts
 # PATH so it wins over any other jq).
 # pytest exits 5 when it collects no tests. That is a pass here: the suite is
 # allowed to be empty until the first tests land. Any other non-zero code fails.
+# -n auto (pytest-xdist, ADR-0008) runs one worker per core; every test keeps
+# its state in its own temp dir (tmp_path, or tempfile in the stdlib-only hook
+# tests), so the tests do not share files and need no xdist_group.
 test-python: check-uv check-jq
-	@echo "==> pytest (testpaths: tests, .claude/hooks/tests)"
-	@PATH="$(TOOLS_DIR):$$PATH" $(UV_RUN) pytest; rc=$$?; \
+	@echo "==> pytest -n auto (testpaths: tests, .claude/hooks/tests)"
+	@PATH="$(TOOLS_DIR):$$PATH" $(UV_RUN) pytest -n auto; rc=$$?; \
 	if [ $$rc -eq 5 ]; then echo "pytest: no tests collected, treating as pass"; exit 0; fi; \
 	exit $$rc
 

@@ -170,8 +170,12 @@ def test_two_concurrent_acquires_serialise(lock_env, tmp_path):
 
 
 def test_timeout_fails_and_names_the_holder(lock_env, tmp_path):
+    # The holder sleeps 2 s: longer than the waiter's 1 s CLUSTER_LOCK_TIMEOUT,
+    # so the lock is still held when the waiter gives up. bash runs the TERM
+    # trap only after the foreground sleep ends, so this sleep sets the test's
+    # run time; keep it short but above the timeout.
     holder = subprocess.Popen(
-        [BASH, str(LOCK_SH), "with", "holder-target", "--", "sleep", "5"],
+        [BASH, str(LOCK_SH), "with", "holder-target", "--", "sleep", "2"],
         env=lock_env,
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
