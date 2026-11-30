@@ -276,6 +276,63 @@ class FailClosedTest(GuardTestCase):
         self.assertAllowed("echo 'oops; ls")
 
 
+class MessageDataTest(GuardTestCase):
+    """Quoted messages and heredoc data are not commands; expansions still are."""
+
+    def test_quoted_message_arguments(self):
+        for cmd in (
+            'git commit -m "helm uninstall x -n default"',
+            "git commit -m 'kubectl delete ns dev; sops --help'",
+            'gh issue create --title "helm uninstall x" --body "minikube delete"',
+            'gh pr create --title "kubectl get secrets" --body "helm uninstall x"',
+            'gh issue comment 52 --body "helm uninstall x"',
+            'gh pr edit 52 --title "helm uninstall x"',
+            'git commit -m "The plan mentions\nhelm uninstall x -n default"',
+        ):
+            with self.subTest(cmd=cmd):
+                self.assertAllowed(cmd)
+
+    def test_quoted_heredoc_message_data(self):
+        for cmd in (
+            "git commit -F - <<'EOF'",
+            "gh issue create --body-file - <<'EOF'",
+            "gh pr create --body-file - <<'EOF'",
+            "gh issue comment 52 --body-file - <<'EOF'",
+            "gh pr edit 52 --body-file - <<'EOF'",
+        ):
+            with self.subTest(cmd=cmd):
+                self.assertAllowed(
+                    cmd + "\nhelm uninstall x -n default\nkubectl get secrets\nEOF"
+                )
+        self.assertAllowed(
+            "git commit -F - <<'EOF'\n"
+            "The text $(helm uninstall x) is literal here.\nEOF"
+        )
+
+    def test_real_calls_after_heredoc_and_in_shell_scripts_block(self):
+        for cmd in (
+            "git commit -F - <<'EOF'\nhelm uninstall x\nEOF\nhelm uninstall x",
+            "bash <<'EOF'\nhelm uninstall x\nEOF",
+            "cat <<'EOF' | bash\nhelm uninstall x\nEOF",
+            "bash <<EOF\nhelm uninstall x\nEOF",
+            "sh -c 'helm uninstall x'",
+            "bash -c 'helm uninstall x -n default'",
+            "eval 'helm uninstall x'",
+            "echo $(helm uninstall x)",
+            "echo `helm uninstall x`",
+            'git commit -m "$(helm uninstall x)"',
+            'gh issue create --body "`helm uninstall x`"',
+            "git commit -F - <<EOF\n$(helm uninstall x)\nEOF",
+            'gh issue create --body-file - <<EOF\n"$(helm uninstall x)"\nEOF',
+            "git commit -F - <<EOF\n'$(helm uninstall x)'\nEOF",
+        ):
+            with self.subTest(cmd=cmd):
+                self.assertBlocked(cmd)
+
+    def test_missing_heredoc_terminator_blocks(self):
+        self.assertBlocked("git commit -F - <<'EOF'\nhelm uninstall x")
+
+
 class ExistingRulesTest(GuardTestCase):
     """Regression: the rules that predate issue #13 still hold."""
 

@@ -199,19 +199,19 @@ def substitution_end(command, start):
     block("an executable substitution cannot be inspected.")
 
 
-def check_substitutions(command, ctx, depth):
-    """Inspect executable substitutions without interpreting single-quoted text."""
+def check_substitutions(command, ctx, depth, heredoc=False):
+    """Inspect executable substitutions (heredoc text has no shell quote state)."""
     quote, i = None, 0
     while i < len(command):
         ch = command[i]
-        if ch == "\\" and quote != "'":
+        if ch == "\\" and (heredoc or quote != "'"):
             i += 2
             continue
-        if ch == quote:
+        if not heredoc and ch == quote:
             quote = None
-        elif quote is None and ch in "'\"":
+        elif not heredoc and quote is None and ch in "'\"":
             quote = ch
-        elif quote != "'":
+        elif heredoc or quote != "'":
             if command.startswith("$(", i):
                 end = substitution_end(command, i + 2)
                 check_line(command[i + 2 : end], ctx, depth + 1)
@@ -270,6 +270,47 @@ def split_commands(command):
     if cur:
         cmds.append(cur)
     return [unwrapped for c in cmds if (unwrapped := unwrap_command(c))]
+
+
+HEREDOC_OPEN = re.compile(r"<<(-?)[ \t]*(?:'([^']+)'|\"([^\"]+)\"|(\\?[\w.-]+))")
+
+
+def heredoc_parts(command):
+    """Yield command headers and their heredoc bodies, refusing ambiguous input."""
+    if "<<" not in tokenize(command):
+        yield command, None, False
+        return
+    lines = command.splitlines(keepends=True)
+    i = 0
+    while i < len(lines):
+        header = lines[i]
+        tokens = tokenize(header)
+        openers = [j for j, token in enumerate(tokens) if token == "<<"]
+        if not openers:
+            yield header, None, False
+            i += 1
+            continue
+        matches = list(HEREDOC_OPEN.finditer(header))
+        if len(openers) != 1 or len(matches) != 1 or openers[0] + 1 >= len(tokens):
+            block("a heredoc cannot be inspected safely.")
+        match = matches[0]
+        delimiter = tokens[openers[0] + 1]
+        if not delimiter or delimiter != (match[2] or match[3] or match[4]).lstrip("\\"):
+            block("a heredoc delimiter cannot be inspected safely.")
+        quoted = match[2] is not None or match[3] is not None or match[4].startswith("\\")
+        strip_tabs = bool(match[1])
+        body = []
+        i += 1
+        while i < len(lines):
+            line = lines[i]
+            if line.rstrip("\r\n").lstrip("\t" if strip_tabs else "\0") == delimiter:
+                break
+            body.append(line)
+            i += 1
+        if i == len(lines):
+            block("a heredoc has no closing delimiter.")
+        yield header, "".join(body), quoted
+        i += 1
 
 
 def flag_values(args, *names):
@@ -641,9 +682,28 @@ class Context:
 def check_line(command, ctx, depth=0):
     if depth > MAX_DEPTH:
         block("the command nests shells too deeply to check.")
-    check_substitutions(command, ctx, depth)
-    for c in split_commands(command):
-        check_simple(c, ctx, depth)
+    for header, body, quoted in heredoc_parts(command):
+        check_substitutions(header, ctx, depth)
+        commands = split_commands(header)
+        for c in commands:
+            check_simple(c, ctx, depth)
+        if body is not None:
+            # The secret-path rule also applies to inert message text.
+            check_secret_paths("heredoc", tokenize(body))
+            if not quoted:
+                check_substitutions(body, ctx, depth, heredoc=True)
+            # Only known message consumers may treat the body as inert data.
+            # All other consumers, including shells and pipes to shells, are
+            # inspected as commands rather than risking a false allow.
+            sinks = [
+                (os.path.basename(c[0]) == "git" and "commit" in c and
+                 "-F" in c and "-" in c)
+                or (os.path.basename(c[0]) == "gh" and
+                    "--body-file" in c and "-" in c)
+                for c in commands
+            ]
+            if not (len(commands) == 1 and sinks[0]):
+                check_line(body, ctx, depth + 1)
 
 
 def check_simple(c, ctx, depth):
