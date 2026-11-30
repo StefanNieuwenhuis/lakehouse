@@ -1,0 +1,57 @@
+---
+# Values for the bootstrap Job (issue #11). Decisions: ADR-0003 (pinning),
+# ADR-0005 and its spike #3 amendment (storage profile, remote signing,
+# credentials), ADR-0006 (lh-catalog, sizing).
+#
+# Steps, each idempotent (files/bootstrap.sh):
+#   1. create S3 bucket `bucket` on SeaweedFS if it is missing;
+#   2. run Lakekeeper's server bootstrap if the server isn't bootstrapped;
+#   3. create warehouse `warehouse.name` if it is missing, then check that its
+#      storage and delete profile match the settings below.
+
+# ADR-0003: curl 8.17.0 pinned by tag and index digest (the same image the
+# charts/lakekeeper README uses for its health check). curl signs the S3
+# requests itself (--aws-sigv4), so no extra S3 CLI is needed.
+image: "curlimages/curl:8.17.0@sha256:935d9100e9ba842cdb060de42472c7ca90cfe9a7c96e4dacb55e79e560b3ff40"
+imagePullPolicy: IfNotPresent
+
+# Lakekeeper (charts/lakekeeper): management API at <url>/management.
+catalog:
+  url: "http://lakekeeper.lh-catalog.svc.cluster.local:8181"
+
+# SeaweedFS S3 gateway (charts/seaweedfs), by full DNS name so the endpoint
+# Lakekeeper hands to clients resolves from every lh- namespace.
+s3:
+  endpoint: "http://seaweedfs-s3.lh-storage.svc.cluster.local:8333"
+  region: us-east-1
+  # ADR-0005: the lh-catalog copy of the S3 key pair from `make secrets`
+  # (keys access-key-id, secret-access-key), by secretKeyRef only.
+  credentialsSecret: s3-credentials
+
+bucket: lakehouse
+
+# Warehouse storage profile, as confirmed by spike #3 (ADR-0005 amendment,
+# finding C4): flavor s3-compat, path-style access, STS disabled, remote
+# signing enabled with URL style "path" (not "path-style"). Delete profile
+# hard, so `purge_table` removes the files (#12).
+warehouse:
+  name: lakehouse
+  keyPrefix: warehouse
+  deleteProfile: hard
+
+# Seconds the script waits for Lakekeeper and the S3 gateway to answer before
+# it fails.
+readyTimeoutSeconds: 120
+
+job:
+  backoffLimit: 0
+  activeDeadlineSeconds: 300
+
+# ADR-0006 / issue #11: at most 0.25 CPU / 256 MiB.
+resources:
+  requests:
+    cpu: 50m
+    memory: 32Mi
+  limits:
+    cpu: 100m
+    memory: 64Mi
