@@ -6,6 +6,12 @@
 # and prints its logs itself, also when it fails.
 # The S3 key pair comes only from the lh-catalog Secret
 # {{ .Values.s3.credentialsSecret }}, by secretKeyRef (ADR-0005).
+#
+# jq (#66): the official jq image is FROM scratch and holds only /jq. It is
+# mounted read-only at /tools as a Kubernetes image volume (volumes[].image,
+# on by default since Kubernetes 1.35, containerd 2.1+; the cluster is
+# v1.36 with containerd 2.3), so the bootstrap container runs /tools/jq ($JQ).
+# Nothing is copied or downloaded at runtime.
 apiVersion: batch/v1
 kind: Job
 metadata:
@@ -62,6 +68,8 @@ spec:
               value: {{ .Values.warehouse.deleteProfile | quote }}
             - name: READY_TIMEOUT
               value: {{ .Values.readyTimeoutSeconds | quote }}
+            - name: JQ
+              value: /tools/jq
             - name: AWS_ACCESS_KEY_ID
               valueFrom:
                 secretKeyRef:
@@ -78,6 +86,9 @@ spec:
               readOnly: true
             - name: tmp
               mountPath: /tmp
+            - name: tools
+              mountPath: /tools
+              readOnly: true
           resources:
             {{- toYaml .Values.resources | nindent 12 }}
       volumes:
@@ -87,3 +98,7 @@ spec:
         - name: tmp
           emptyDir:
             sizeLimit: 8Mi
+        - name: tools
+          image:
+            reference: {{ .Values.jqImage | quote }}
+            pullPolicy: {{ .Values.imagePullPolicy }}

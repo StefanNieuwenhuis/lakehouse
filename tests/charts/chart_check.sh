@@ -16,7 +16,8 @@
 #   policy    for every chart and each of its values*.yaml files:
 #             scripts/helm-repos.sh, helm dependency build, helm template, then
 #             kube-linter with $KUBE_LINTER_CONFIG (the requests/limits and
-#             image digest policies) on the output.
+#             container image digest policies) and an image-volume digest
+#             check on the output.
 #
 # A chart without values*.yaml files is rendered once with its defaults.
 # With no chart dirs the script passes and says so. Exits non-zero if any
@@ -127,8 +128,65 @@ check_one() {
     # Both passes always run, so the output reports every invalid document.
     return "$rc"
   else
-    echo "--> kube-linter requests/limits and image digest policy: $label"
+    echo "--> kube-linter requests/limits and container image digest policy: $label"
     "$kube_linter" lint --config "$KUBE_LINTER_CONFIG" "$rendered" || return 1
+    echo "--> image volume digest policy: $label"
+    if ! uv run --locked python - "$rendered" <<'PY'
+import re
+import sys
+from pathlib import Path
+
+import yaml
+
+image_reference = re.compile(r".*:[^/@:]+@sha256:[a-f0-9]{64}")
+invalid = 0
+
+for resource in yaml.safe_load_all(Path(sys.argv[1]).read_text(encoding="utf-8")):
+    if not isinstance(resource, dict):
+        continue
+
+    kind = resource.get("kind")
+    spec = resource.get("spec")
+    if not isinstance(spec, dict):
+        continue
+    if kind == "CronJob":
+        pod_spec = spec.get("jobTemplate", {}).get("spec", {}).get("template", {}).get("spec", {})
+    elif kind == "Pod":
+        pod_spec = spec
+    elif kind in {"Deployment", "DaemonSet", "StatefulSet", "ReplicaSet", "ReplicationController", "Job"}:
+        pod_spec = spec.get("template", {}).get("spec", {})
+    else:
+        continue
+
+    if not isinstance(pod_spec, dict):
+        continue
+    volumes = pod_spec.get("volumes", [])
+    if not isinstance(volumes, list):
+        continue
+    for volume in volumes:
+        if not isinstance(volume, dict):
+            continue
+        image = volume.get("image")
+        if image is None:
+            continue
+        reference = image.get("reference") if isinstance(image, dict) else None
+        if not isinstance(reference, str) or not image_reference.fullmatch(reference):
+            name = resource.get("metadata", {}).get("name", "<unnamed>")
+            volume_name = volume.get("name", "<unnamed>")
+            print(
+                f'ERROR: {kind} {name} volume "{volume_name}" has an invalid image volume '
+                f'reference, "{reference}" (check: image-pinned-by-digest)',
+                file=sys.stderr,
+            )
+            invalid += 1
+
+if invalid:
+    print(f"found {invalid} invalid image volume reference(s)", file=sys.stderr)
+    sys.exit(1)
+PY
+    then
+      return 1
+    fi
   fi
 }
 

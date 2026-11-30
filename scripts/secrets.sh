@@ -9,6 +9,11 @@
 #   secrets.sh apply    ensure the age key and .env.dev.sops, then apply each
 #                       value as a Kubernetes Secret only in the namespaces of
 #                       the ADR-0005 placement table.
+#   ROTATE=s3 secrets.sh apply
+#                       the same, but the three S3 Secrets may differ from the
+#                       cluster: a differing one is applied and logged
+#                       `rotated` (#66, ADR-0005 amendment "Manual S3 key
+#                       rotation"). Any other differing Secret still fails.
 #   secrets.sh verify   per Secret key, print the sha256 of the in-cluster
 #                       value, the sha256 of the decrypted file value, and
 #                       whether they match. Exits 1 on any mismatch.
@@ -25,7 +30,9 @@
 #               worktree never generates a second set of values.
 #
 # Values are generated in memory only when a key is missing; existing values
-# are never changed or rotated. Decryption happens in memory: plaintext lives
+# are never changed or rotated. A cluster value that differs from the file is
+# refused, except for the S3 Secrets with ROTATE=s3, after the user changed
+# the S3 key pair in the file by hand. Decryption happens in memory: plaintext lives
 # only in shell variables and pipes (printf is a builtin, so values never show
 # up in a process argument list). No heredocs or here-strings, because bash
 # 3.2 (macOS /bin/bash) backs them with temp files. Nothing here enables
@@ -35,6 +42,7 @@
 #   SOPS_VERSION, AGE_VERSION  pinned versions; the tools must match exactly.
 #   KUBE_CONTEXT               kubectl context (the minikube profile, `dev`).
 #   CLUSTER_LOCK               path to scripts/cluster-lock.sh.
+#   ROTATE                     empty (unset) or s3; s3 only with apply.
 set -euo pipefail
 set +x
 umask 077
@@ -53,6 +61,15 @@ esac
 : "${KUBE_CONTEXT:?KUBE_CONTEXT is not set (run through make)}"
 : "${CLUSTER_LOCK:?CLUSTER_LOCK is not set (run through make)}"
 
+# ROTATE is checked before anything is decrypted or applied. Empty counts as
+# unset, so a plain `make secrets` behaves as before.
+ROTATE="${ROTATE:-}"
+case "$ROTATE" in
+  "") ;;
+  s3) [ "$cmd" = apply ] || die "ROTATE=s3 is valid only with make secrets. Nothing was applied." ;;
+  *) die "ROTATE accepts only s3 (make secrets ROTATE=s3). Nothing was applied." ;;
+esac
+
 "$CLUSTER_LOCK" held || die "secrets.sh $cmd must run under the cluster lock; use make secrets or make secrets-verify."
 
 # --- Placement (ADR-0005) ---------------------------------------------------
@@ -63,6 +80,14 @@ lh-storage:pg-lakekeeper:kubernetes.io/basic-auth
 lh-catalog:s3-credentials:Opaque
 lh-catalog:pg-lakekeeper:kubernetes.io/basic-auth
 lh-catalog:lakekeeper-encryption-key:Opaque"
+
+# The Secrets that hold the S3 key pair: the only ones ROTATE=s3 may change.
+is_s3_secret() { # <ns> <name>
+  case "$1/$2" in
+    lh-storage/s3-credentials|lh-storage/seaweedfs-s3-config|lh-catalog/s3-credentials) return 0 ;;
+    *) return 1 ;;
+  esac
+}
 
 # Splits a PLACEMENT entry into the caller's ns, name and type.
 split_entry() { ns="${1%%:*}"; name="${1#*:}"; type="${name#*:}"; name="${name%%:*}"; }
@@ -314,18 +339,26 @@ manifest() {
 }
 
 apply_secrets() {
-  local entry ns name type k have want conflicts="" before after
+  local entry ns name type k have want conflicts="" rotating=" " before after
   # Refuse to overwrite a different in-cluster value: no rotation (ADR-0005),
-  # so a difference means .env.dev.sops or the age key was replaced.
+  # so a difference means .env.dev.sops or the age key was replaced. The one
+  # exception is ROTATE=s3 for the S3 Secrets (#66): those are collected in
+  # `rotating` and applied. Only digests are compared, and none is printed.
   for entry in $PLACEMENT; do
     split_entry "$entry"
     for k in $(keys_of "$name"); do
       have="$(cluster_digest "$ns" "$name" "$k")"
       [ "$have" != absent ] || continue
       want="$(file_digest "$name" "$k")"
-      [ "$have" = "$want" ] || conflicts="$conflicts $ns/$name/$k"
+      [ "$have" != "$want" ] || continue
+      if [ "$ROTATE" = s3 ] && is_s3_secret "$ns" "$name"; then
+        case "$rotating" in *" $ns/$name "*) ;; *) rotating="$rotating$ns/$name " ;; esac
+      else
+        conflicts="$conflicts $ns/$name/$k"
+      fi
     done
   done
+  have=""; want=""
   if [ -n "$conflicts" ]; then
     die "in-cluster values differ from $(basename "$ENV_FILE") for:$conflicts. Values are never rotated, so the file or age key was probably lost or replaced. Nothing was applied. Recovery (ADR-0005): recreate the cluster with 'minikube delete -p dev' (run it yourself; agents may not), then 'make cluster-up deploy'. See infra/minikube/README.md."
   fi
@@ -339,6 +372,8 @@ apply_secrets() {
     after="$(resource_version "$ns" "$name")"
     if [ -z "$before" ]; then
       log "$ns/$name ($type): created"
+    elif case "$rotating" in *" $ns/$name "*) true ;; *) false ;; esac; then
+      log "$ns/$name ($type): rotated"
     elif [ "$before" = "$after" ]; then
       log "$ns/$name ($type): unchanged"
     else
