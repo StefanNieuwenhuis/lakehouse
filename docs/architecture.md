@@ -2,7 +2,7 @@
 
 This document describes the target architecture of the local lakehouse, its components, how they connect, and the delivery phases with their gates. The decisions behind it are in [`docs/adr/`](adr/).
 
-Last updated: 2026-11-30 (Phase 1 planning, amended after the PR #14 review, after spike #3, for the naming conventions in ADR-0007, and for the Phase 1 follow-up issues in the waves table, #61).
+Last updated: 2026-11-30 (Phase 1 planning, amended after the PR #14 review, after spike #3, for the naming conventions in ADR-0007, for the Phase 1 follow-up issues in the waves table (#61), and for the bootstrap hardening follow-ups #66 and #67).
 
 ## Overview
 
@@ -35,7 +35,7 @@ A local data lakehouse on a single-node minikube cluster (profile `dev`, Apple S
 | CloudNativePG operator 1.30.2 | 1 | `lh-ops` (watches `lh-storage`) | Manages Postgres | `charts/cnpg-operator` wrapping `cnpg/cloudnative-pg` 0.29.2 | 0004 |
 | Postgres 17 (CNPG Cluster, 1 instance) | 1 | `lh-storage` | Catalog metadata for Lakekeeper. Later the Dagster metadata DB. One database and role per consumer | `charts/postgres` (in-repo) | 0004 |
 | Lakekeeper 0.15.1 | 1 | `lh-catalog` | Iceberg REST catalog with warehouse `lakehouse`. Auth disabled in Phase 1. Signs S3 requests for clients | `charts/lakekeeper` wrapping `lakekeeper/lakekeeper` 0.15.0 (Postgres and OpenFGA subcharts disabled) | 0003, 0005 |
-| Bootstrap Job | 1 | `lh-catalog` | Idempotently creates the bucket, runs the Lakekeeper server bootstrap, and creates the warehouse | in `charts/lakekeeper` or `infra/` | 0005, 0006 |
+| Bootstrap Job | 1 | `lh-catalog` | Idempotently creates the bucket, runs the Lakekeeper server bootstrap, and creates the warehouse. Pushes the S3 key pair to the warehouse as its storage credential on every run, so a manual key rotation reaches Lakekeeper (#66) | `charts/lakekeeper-bootstrap` | 0005, 0006 |
 | Smoke Job | 1 | `lh-ops` | Phase 1 gate (PyIceberg) | `tests/smoke/` | 0006 |
 | Trino | 2 | `lh-compute` | SQL engine over Iceberg through Lakekeeper | TBD | TBD |
 | Ingestion (dlt / PyIceberg) and dbt | 3 | TBD | Load raw data and transform sources, then staging, then marts | n/a | TBD |
@@ -73,7 +73,7 @@ Namespaces and quotas are created by `make cluster-up` from manifests in `infra/
 Details are in ADR-0005.
 
 - **One source:** `.env.dev.sops`, a gitignored dotenv file encrypted with SOPS and age. The age key is in `~/.config/sops/age/`.
-- **Single decryption path:** `make secrets` decrypts in memory and applies each value **only to the namespaces that consume it**. It never echoes values. `make secrets-verify` prints only sha256 digests.
+- **Single decryption path:** `make secrets` decrypts in memory and applies each value **only to the namespaces that consume it**. It never echoes values. `make secrets-verify` prints only sha256 digests. It refuses any in-cluster value that differs from the encrypted file. The only exception is `make secrets ROTATE=s3`, which applies a manually rotated S3 key pair to the three S3 Secrets and still refuses every other difference (#66, ADR-0005 amendment "Manual S3 key rotation").
 
 | Secret | Namespaces |
 |---|---|
@@ -134,7 +134,8 @@ Calico adds about 0.25 CPU and 0.5 GiB in `kube-system`.
   - Helm v4.3.1, kubeconform, kube-linter and gitleaks pinned as Makefile variables;
   - the CRDs-catalog pinned to a commit SHA;
   - GitHub Actions pinned to commit SHAs;
-  - `sops` and `age` versions checked by `make secrets`.
+  - `sops` and `age` versions checked by `make secrets`;
+  - jq 1.8.2 pinned with SHA-256 digests in `mk/lint.mk` for the host (`check-jq`; `make bootstrap` will depend on it, #66), and an official jq image pinned by tag and digest in the bootstrap Job (#66).
 - `make lint` runs yamllint, ruff, sqlfluff and a requests/limits policy check on the rendered charts.
 - `make helm-template` runs, for every chart and values file, `helm dependency build`, `helm lint` and `helm template`, then validates the output with `kubeconform -strict` (CRD schemas included).
 - `make test` runs pytest, including the hook tests and the lock tests. It passes when there are no tests. Fixture charts under `tests/` prove the chart checks.
@@ -191,7 +192,7 @@ At most **three agents** work at the same time. A wave starts when the issues it
 | 2 | 6 secrets (SOPS); 8 CNPG operator; 16 gitleaks | 6 needs 5, 15 and 18 |
 | 3 | 7 SeaweedFS chart; 9 Postgres cluster; 20 board process docs | 20 needs 19 |
 | 4 | 10 Lakekeeper; 12 smoke gate (in development); 46 `DEPLOY_READY` wait-loop test; 47 `postgres-check` Pod cleanup on undeploy | 46 and 47 need 9 |
-| 5 | 11 bootstrap, then 12's gate run and PR; 51 reset release values on deploy; 58 image digest pin check; 59 deploy straight after undeploy (minikube hostPath); 60 `UNDEPLOY_TEST_PODS` loop test | 58 needs 10 and 53. 59 and 60 need 47 |
+| 5 | 11 bootstrap, then 12's gate run and PR; 51 reset release values on deploy; 58 image digest pin check; 59 deploy straight after undeploy (minikube hostPath); 60 `UNDEPLOY_TEST_PODS` loop test; 66 bootstrap hardening (jq, escaped keys, credential sync); 67 `bootstrap.sh` unit tests | 58 needs 10 and 53. 59 and 60 need 47. 66 needs 11. 67 needs 66 |
 | 6 | 17 NetworkPolicies | Needs 11 and 12. The gate runs again with policies on |
 
 ## Phases and gates
