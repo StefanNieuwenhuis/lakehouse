@@ -1,0 +1,4 @@
+---
+# The HTTP dependency is only downloaded by helm dependency build, never rendered.
+lakekeeper:
+  enabled: false
