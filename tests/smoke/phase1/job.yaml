@@ -1,0 +1,71 @@
+---
+# Phase 1 smoke Job (issue #12, ADR-0005, ADR-0006). Template: `make
+# smoke-phase1` replaces the __NAME__ placeholders (make smoke-phase1-render
+# prints the result) and applies it in lh-ops.
+#
+# - No Secrets: no secretKeyRef, envFrom, Secret volume or service account
+#   token. S3 requests are signed by Lakekeeper (remote signing).
+# - Lakekeeper by full DNS name in lh-catalog (SMOKE_CATALOG_URI).
+# - PYICEBERG_MAX_WORKERS comes from make (default 1, ADR-0005 amendment).
+# - backoffLimit 0 and restartPolicy Never: no retries (ADR-0006 amendment).
+# - Limits 1 CPU / 1 GiB, the smoke Job budget in the ADR-0006 lh-ops quota.
+# - No ttlSecondsAfterFinished: the finished pod stays for its logs and the
+#   credential log scan, and the next run deletes it.
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: smoke-phase1
+  namespace: lh-ops
+  labels:
+    app.kubernetes.io/name: smoke-phase1
+    app.kubernetes.io/part-of: lakehouse
+    app.kubernetes.io/managed-by: make-smoke
+spec:
+  backoffLimit: 0
+  # Fails the Job itself if 5 round trips take longer (or the pod hangs).
+  activeDeadlineSeconds: 600
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: smoke-phase1
+        app.kubernetes.io/part-of: lakehouse
+    spec:
+      restartPolicy: Never
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: smoke
+          image: "__SMOKE_IMAGE__"
+          imagePullPolicy: Never
+          env:
+            - name: PYICEBERG_MAX_WORKERS
+              value: "__PYICEBERG_MAX_WORKERS__"
+            - name: SMOKE_CATALOG_URI
+              value: "__SMOKE_CATALOG_URI__"
+            - name: SMOKE_WAREHOUSE
+              value: "__SMOKE_WAREHOUSE__"
+          resources:
+            requests:
+              cpu: 250m
+              memory: 512Mi
+            limits:
+              cpu: "1"
+              memory: 1Gi
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: tmp
+          emptyDir:
+            sizeLimit: 256Mi

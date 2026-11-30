@@ -1,9 +1,12 @@
 # gitleaks config for `make secrets-scan` (mk/lint.mk, ADR-0005, #16).
 # Owner: test-engineer.
 #
-# Uses gitleaks' built-in default rules unchanged, and adds one allowlist:
-# files under tests/fixtures/, which may hold fake credentials on purpose.
-# The allowlist covers only paths under tests/fixtures/; do not widen it.
+# Uses gitleaks' built-in default rules unchanged, and adds two allowlists:
+# 1. files under tests/fixtures/, which may hold fake credentials on purpose;
+# 2. the exact dummy values in tests/smoke/test_secrets_log_scan.py (#12),
+#    and only in that file (condition AND: path and value must both match).
+# Each allowlist is as narrow as it can be; do not widen either one. Prefer
+# moving new fake credentials under tests/fixtures/ over adding entries here.
 
 title = "lakehouse"
 
@@ -13,3 +16,13 @@ useDefault = true
 [[allowlists]]
 description = "Test fixtures only (ADR-0005)"
 paths = ['''^tests/fixtures/''']
+
+[[allowlists]]
+description = "Dummy values in the secrets-log-scan unit test (#12)"
+condition = "AND"
+paths = ['''^tests/smoke/test_secrets_log_scan\.py$''']
+regexTarget = "match"
+regexes = [
+  '''AKDUMMY0123456789XYZ''',
+  '''f00dfeedcafe1234deadbeef5678''',
+]
