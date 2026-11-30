@@ -137,6 +137,12 @@ SECRETS_ENV = SOPS_VERSION="$(SOPS_VERSION)" AGE_VERSION="$(AGE_VERSION)" \
 
 # First prerequisite of the targets here: fail before tools are installed,
 # the lock is taken or anything is applied.
+ifneq ($(strip $(ROTATE)),)
+ifneq ($(filter-out secrets secrets-locked,$(MAKECMDGOALS)),)
+$(call NO_ROTATE,$(filter-out secrets secrets-locked,$(MAKECMDGOALS)))
+endif
+endif
+
 no-rotate:
 	$(call NO_ROTATE,$(or $(filter-out no-rotate,$(MAKECMDGOALS)),<target>))
 	@:
