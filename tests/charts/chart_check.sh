@@ -5,16 +5,18 @@
 # Usage: chart_check.sh <template|policy> [chart-dir ...]
 #
 #   template  for every chart and each of its values*.yaml files:
-#             helm dependency build, helm lint --strict, helm template, then
-#             kubeconform -strict -summary on the rendered output. Kubernetes
-#             schemas and CRD schemas (datreeio CRDs-catalog) both come from
-#             commit-pinned URLs; a resource without a schema is an error.
-#             CustomResourceDefinition documents are the one exception: they
+#             scripts/helm-repos.sh, helm dependency build, helm lint --strict,
+#             helm template, then kubeconform -strict -summary on the rendered
+#             output. Kubernetes schemas and CRD schemas (datreeio
+#             CRDs-catalog) both come from commit-pinned URLs; a resource
+#             without a schema is an error. CustomResourceDefinition
+#             documents are the one exception: they
 #             are validated in a separate pass against the non-strict schema
 #             (see crd_kind_schema below, #8).
 #   policy    for every chart and each of its values*.yaml files:
-#             helm dependency build, helm template, then kube-linter with
-#             $KUBE_LINTER_CONFIG (the requests/limits policy) on the output.
+#             scripts/helm-repos.sh, helm dependency build, helm template, then
+#             kube-linter with $KUBE_LINTER_CONFIG (the requests/limits
+#             policy) on the output.
 #
 # A chart without values*.yaml files is rendered once with its defaults.
 # With no chart dirs the script passes and says so. Exits non-zero if any
@@ -35,6 +37,9 @@ fi
 
 here="$(cd "$(dirname "$0")" && pwd)"
 helm="$("$here/ensure_tool.sh" helm)"
+# Registers a chart's HTTP(S) dependency repos (#10); called before every
+# helm dependency build below (#53).
+helm_repos="$here/../../scripts/helm-repos.sh"
 : "${KUBERNETES_VERSION:?}"
 if [ "$mode" = template ]; then
   kubeconform="$("$here/ensure_tool.sh" kubeconform)"
@@ -132,6 +137,14 @@ for chart in "$@"; do
   echo "==> $mode: $chart"
   if [ ! -f "$chart/Chart.yaml" ]; then
     echo "ERROR: $chart has no Chart.yaml" >&2
+    failed+=("$chart")
+    continue
+  fi
+  # Register the chart's HTTP(S) dependency repos first, with the pinned helm,
+  # so dependency build works with a clean Helm config, as in CI (#53,
+  # ADR-0003 amendment). OCI and dependency-free charts register nothing.
+  if ! HELM="$helm" "$helm_repos" "$chart"; then
+    echo "ERROR: registering HTTP dependency repos failed for $chart" >&2
     failed+=("$chart")
     continue
   fi
