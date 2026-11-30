@@ -148,6 +148,10 @@ undeploy-locked:
 	@set -eu; \
 	if [ -z "$(strip $(DEPLOY_RELEASES))" ]; then echo "==> undeploy: no releases in DEPLOY_RELEASES yet"; fi; \
 	for pair in $(DEPLOY_RELEASES); do $(SPLIT_PAIR); done; \
+	for t in $(UNDEPLOY_TEST_PODS); do \
+	  tns="$${t#*=}"; tns="$${tns%%/*}"; \
+	  case "$$tns" in ''|*[![:lower:]]*) echo "ERROR: bad UNDEPLOY_TEST_PODS entry '$$t' (want <release>=<ns>/<pod>, ns in [a-z]+)" >&2; exit 1 ;; esac; \
+	done; \
 	for pair in $(strip $(call reverse,$(DEPLOY_RELEASES))); do \
 	  $(SPLIT_PAIR); \
 	  echo "==> undeploy: $$rel from lh-$$ns"; \
@@ -155,7 +159,6 @@ undeploy-locked:
 	  for t in $(UNDEPLOY_TEST_PODS); do \
 	    if [ "$${t%%=*}" = "$$rel" ]; then \
 	      tns="$${t#*=}"; tns="$${tns%%/*}"; pod="$${t#*/}"; \
-	      case "$$tns" in ''|*[![:lower:]]*) echo "ERROR: bad UNDEPLOY_TEST_PODS entry '$$t' (want <release>=<ns>/<pod>, ns in [a-z]+)" >&2; exit 1 ;; esac; \
 	      echo "==> undeploy: test pod $$pod from lh-$$tns"; \
 	      $(KUBECTL) -n "lh-$$tns" delete pod "$$pod" --ignore-not-found --wait; \
 	    fi; \
