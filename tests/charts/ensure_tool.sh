@@ -1,11 +1,12 @@
 #!/usr/bin/env bash
 # ensure_tool.sh - print the path of a pinned binary tool (helm, kubeconform,
-# kube-linter, lychee, jq).
+# kube-linter, lychee, jq, sops, age, age-keygen).
 # Owner: test-engineer. Called by tests/charts/chart_check.sh and mk/lint.mk;
 # the versions and SHA-256 digests are pinned in mk/helm.mk (chart tools) and
-# mk/lint.mk (lychee, jq) (ADR-0003).
+# mk/lint.mk (lychee, jq; and the sops/age digests, whose versions come from
+# infra/minikube/versions.mk) (ADR-0003, ADR-0005).
 #
-# Usage: ensure_tool.sh <helm|kubeconform|kube-linter|lychee|jq>
+# Usage: ensure_tool.sh <helm|kubeconform|kube-linter|lychee|jq|sops|age|age-keygen>
 #
 # Resolution order:
 #   1. $TOOLS_DIR/<tool>, if it reports exactly the pinned version;
@@ -15,10 +16,14 @@
 #      Set TOOLS_DOWNLOAD=0 to disable this step and fail instead.
 #
 # Any failure exits non-zero with an "ERROR:" line naming the tool, the version
-# found and the version required. Progress goes to stderr; stdout is the path.
+# found and the version required, and leaves no new binary in $TOOLS_DIR.
+# Progress goes to stderr; stdout is the path.
+#
+# age and age-keygen ship in one release tarball, so fetching either installs
+# both (after the one checksum check) and the other resolves without a download.
 set -euo pipefail
 
-tool="${1:?usage: ensure_tool.sh <helm|kubeconform|kube-linter|lychee|jq>}"
+tool="${1:?usage: ensure_tool.sh <helm|kubeconform|kube-linter|lychee|jq|sops|age|age-keygen>}"
 : "${TOOLS_DIR:?TOOLS_DIR is not set (run through make)}"
 : "${TOOLS_OS:?TOOLS_OS is not set (run through make)}"
 : "${TOOLS_ARCH:?TOOLS_ARCH is not set (run through make)}"
@@ -69,8 +74,27 @@ case "$tool" in
     member=""
     sha_var="JQ_SHA256_${TOOLS_OS}_${TOOLS_ARCH}"
     ;;
-  *) die "unknown tool '$tool' (expected helm, kubeconform, kube-linter, lychee or jq)" ;;
+  sops)
+    # SOPS_VERSION is the bare version (3.13.3); the tag and assets add "v".
+    # A bare binary, not an archive: sops-v<version>.<os>.<arch>.
+    want="${SOPS_VERSION:?SOPS_VERSION is not set}"
+    url="https://github.com/getsops/sops/releases/download/v${want}/sops-v${want}.${TOOLS_OS}.${TOOLS_ARCH}"
+    member=""
+    sha_var="SOPS_SHA256_${TOOLS_OS}_${TOOLS_ARCH}"
+    ;;
+  age|age-keygen)
+    # AGE_VERSION carries the "v" (v1.3.2). One tarball holds age/age and
+    # age/age-keygen; both are installed from it.
+    want="${AGE_VERSION:?AGE_VERSION is not set}"
+    url="https://github.com/FiloSottile/age/releases/download/${want}/age-${want}-${TOOLS_OS}-${TOOLS_ARCH}.tar.gz"
+    member="age/$tool"
+    companions="age/age age/age-keygen"
+    sha_var="AGE_SHA256_${TOOLS_OS}_${TOOLS_ARCH}"
+    ;;
+  *) die "unknown tool '$tool' (expected helm, kubeconform, kube-linter, lychee, jq, sops, age or age-keygen)" ;;
 esac
+# Archive members to install (default: only the requested one).
+companions="${companions:-$member}"
 
 # Prints the version a binary reports, or nothing if it can't run.
 version_of() {
@@ -82,6 +106,11 @@ version_of() {
     # "lychee 0.24.2" and "jq-1.8.2"; the pins carry the bare version.
     lychee) "$1" --version 2>/dev/null | head -n1 | sed -n 's/^lychee //p' || true ;;
     jq) "$1" --version 2>/dev/null | head -n1 | sed -n 's/^jq-//p' || true ;;
+    # "sops 3.13.3". Without SOPS_DISABLE_VERSION_CHECK, sops --version also
+    # queries GitHub for the latest release and appends "(latest)".
+    sops) SOPS_DISABLE_VERSION_CHECK=1 "$1" --version 2>/dev/null | head -n1 | sed -n 's/^sops \([^ ]*\).*/\1/p' || true ;;
+    # Both print the tag, e.g. "v1.3.2".
+    age|age-keygen) "$1" --version 2>/dev/null | head -n1 || true ;;
   esac
 }
 
@@ -118,18 +147,28 @@ if command -v sha256sum >/dev/null 2>&1; then
 else
   got="$(shasum -a 256 "$tmp/download" | cut -d' ' -f1)"
 fi
-[ "$got" = "$sha" ] || die "$tool $want checksum mismatch for $url: expected $sha, got $got."
+[ "$got" = "$sha" ] || die "$tool $want is required, found: $found. Checksum mismatch for $url: expected $sha, got $got. Nothing was installed."
 
+# Check the version of everything to be installed before installing any of
+# it, so a bad release leaves nothing behind in $TOOLS_DIR.
 mkdir -p "$TOOLS_DIR"
 if [ -n "$member" ]; then
-  tar -xzf "$tmp/download" -C "$tmp" "$member" || die "could not extract $member from $url"
-  install -m 0755 "$tmp/$member" "$local_bin"
+  # shellcheck disable=SC2086 # companions is a space-separated member list
+  tar -xzf "$tmp/download" -C "$tmp" $companions || die "could not extract $companions from $url"
+  for m in $companions; do
+    have="$(version_of "$tmp/$m")"
+    [ "$have" = "$want" ] || die "$tool $want is required, found: $found. ${m##*/} in $url reports '${have:-unknown version}', expected $want. Nothing was installed."
+  done
+  for m in $companions; do
+    install -m 0755 "$tmp/$m" "$TOOLS_DIR/${m##*/}"
+  done
 else
   # Bare binary: the download itself is the tool.
+  chmod 0755 "$tmp/download"
+  have="$(version_of "$tmp/download")"
+  [ "$have" = "$want" ] || die "$tool $want is required, found: $found. $url reports '${have:-unknown version}', expected $want. Nothing was installed."
   install -m 0755 "$tmp/download" "$local_bin"
 fi
 
-have="$(version_of "$local_bin")"
-[ "$have" = "$want" ] || die "$tool fetched from $url reports '$have', expected $want."
 echo "==> $tool $want installed at $local_bin (sha256 verified)" >&2
 echo "$local_bin"
