@@ -77,6 +77,11 @@ expect image_tag_only_in_containers_fails_lint_charts_policy policy broken-image
   'container "web" is using an invalid container image, "busybox:1.37.0"' \
   "check: image-pinned-by-digest" \
   "found 1 lint errors"
+# ADR-0003 asks for tag AND digest, so a digest-only image fails as well.
+expect image_digest_only_without_tag_fails_lint_charts_policy policy broken-image-digest-only fail \
+  'container "web" is using an invalid container image, "busybox@sha256:a7dbc319b1438115a207e11930dc4bb3e643dcb3ec0bdd694bb36cd8fad289ec"' \
+  "check: image-pinned-by-digest" \
+  "found 1 lint errors"
 expect image_latest_in_init_containers_fails_lint_charts_policy policy broken-image-latest-init fail \
   'container "wait" is using an invalid container image, "busybox:latest"' \
   "check: image-pinned-by-digest" \
