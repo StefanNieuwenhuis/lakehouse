@@ -30,6 +30,9 @@ tool="${1:?usage: ensure_tool.sh <helm|kubeconform|kube-linter|lychee|jq|sops|ag
 
 die() { echo "ERROR: $*" >&2; exit 1; }
 
+# Per-tool settings; reset so nothing is inherited from the environment.
+companions=""
+
 case "$tool" in
   helm)
     want="${HELM_VERSION:?HELM_VERSION is not set}"
@@ -159,8 +162,15 @@ if [ -n "$member" ]; then
     have="$(version_of "$tmp/$m")"
     [ "$have" = "$want" ] || die "$tool $want is required, found: $found. ${m##*/} in $url reports '${have:-unknown version}', expected $want. Nothing was installed."
   done
+  # Install all members or none: if one fails, remove those already installed.
+  moved=()
   for m in $companions; do
-    install -m 0755 "$tmp/$m" "$TOOLS_DIR/${m##*/}"
+    dest="$TOOLS_DIR/${m##*/}"
+    if ! install -m 0755 "$tmp/$m" "$dest"; then
+      for d in ${moved[@]+"${moved[@]}"}; do rm -f "$d"; done
+      die "$tool $want is required, found: $found. Could not install ${m##*/} into $TOOLS_DIR. Nothing was installed."
+    fi
+    moved+=("$dest")
   done
 else
   # Bare binary: the download itself is the tool.
