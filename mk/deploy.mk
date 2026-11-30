@@ -19,8 +19,14 @@
 #              and print, per Secret key, the
 #              sha256 of the in-cluster and the file value and whether they
 #              match. Never prints a value.
-#   bootstrap  take the cluster lock and run the bootstrap Job in lh-catalog.
-#              Skeleton; a later chart issue fills it.
+#   bootstrap  take the cluster lock and `helm upgrade --install` release
+#              lakekeeper-bootstrap (charts/lakekeeper-bootstrap) in
+#              lh-catalog. Each run creates the Job
+#              lakekeeper-bootstrap-<revision>, which creates bucket
+#              lakehouse, runs Lakekeeper's server bootstrap and creates
+#              warehouse lakehouse, each only if missing (#11). Waits until
+#              the Job completes or fails, always prints its logs, and exits
+#              non-zero if it failed. `deploy` runs it last, under its lock.
 #   storage-check  take the cluster lock and run the seaweedfs chart's helm
 #              test in lh-storage: a short-lived pod lists buckets path-style
 #              with SigV4 (keys by secretKeyRef) and prints only the HTTP
@@ -64,6 +70,14 @@ DEPLOY_READY := postgres=cluster/postgres
 # its log can be read. undeploy deletes each Pod by name, in lh-<ns> only,
 # right after its release. One <release>=<ns>/<pod> per line.
 UNDEPLOY_TEST_PODS := postgres=catalog/postgres-check
+
+# Bootstrap release (#11): installed by `bootstrap`, not by the DEPLOY_RELEASES
+# loop, so `make bootstrap` can re-run it on its own. undeploy removes it
+# before the releases it depends on. <release>:<ns>, chart charts/<release>.
+BOOTSTRAP_RELEASE := lakekeeper-bootstrap:catalog
+# Seconds `bootstrap` waits for the Job; above the chart's
+# job.activeDeadlineSeconds (300), so the Job itself times out first.
+BOOTSTRAP_TIMEOUT := 360
 
 HELM ?= helm
 KUBECTL ?= kubectl
@@ -120,7 +134,7 @@ secrets: $(SECRETS_TOOLS)
 secrets-verify: $(SECRETS_TOOLS)
 	@$(CLUSTER_LOCK) with secrets-verify -- $(SUBMAKE) secrets-verify-locked
 
-## bootstrap: run the bootstrap Job in lh-catalog (skeleton).
+## bootstrap: idempotent Job in lh-catalog: bucket, Lakekeeper bootstrap, warehouse lakehouse.
 bootstrap:
 	@$(CLUSTER_LOCK) with bootstrap -- $(SUBMAKE) bootstrap-locked
 
@@ -153,12 +167,12 @@ undeploy-locked:
 	$(REQUIRE_LOCK)
 	@set -eu; \
 	if [ -z "$(strip $(DEPLOY_RELEASES))" ]; then echo "==> undeploy: no releases in DEPLOY_RELEASES yet"; fi; \
-	for pair in $(DEPLOY_RELEASES); do $(SPLIT_PAIR); done; \
+	for pair in $(BOOTSTRAP_RELEASE) $(DEPLOY_RELEASES); do $(SPLIT_PAIR); done; \
 	for t in $(UNDEPLOY_TEST_PODS); do \
 	  tns="$${t#*=}"; tns="$${tns%%/*}"; \
 	  case "$$tns" in ''|*[![:lower:]]*) echo "ERROR: bad UNDEPLOY_TEST_PODS entry '$$t' (want <release>=<ns>/<pod>, ns in [a-z]+)" >&2; exit 1 ;; esac; \
 	done; \
-	for pair in $(strip $(call reverse,$(DEPLOY_RELEASES))); do \
+	for pair in $(BOOTSTRAP_RELEASE) $(strip $(call reverse,$(DEPLOY_RELEASES))); do \
 	  $(SPLIT_PAIR); \
 	  echo "==> undeploy: $$rel from lh-$$ns"; \
 	  $(HELM) uninstall "$$rel" -n "lh-$$ns" --ignore-not-found --wait; \
@@ -179,9 +193,39 @@ secrets-verify-locked:
 	$(REQUIRE_LOCK)
 	@$(SECRETS_ENV) $(SECRETS_SCRIPT) verify
 
+# The Job name comes from the release revision (`helm history`). The wait
+# polls the Job's conditions instead of `kubectl wait`, which can wait for
+# only one of Complete and Failed. The logs are printed in every case; with
+# no pod to read (for example an image pull error) the Job's pods are listed.
+# BOOTSTRAP_RELEASE= (empty) makes bootstrap a no-op, for tests with stubs.
 bootstrap-locked:
 	$(REQUIRE_LOCK)
-	@echo "==> bootstrap: skeleton, no bootstrap Job yet"
+	@set -eu; pair="$(strip $(BOOTSTRAP_RELEASE))"; \
+	if [ -z "$$pair" ]; then echo "==> bootstrap: BOOTSTRAP_RELEASE is empty, nothing to do"; exit 0; fi; \
+	$(SPLIT_PAIR); \
+	echo "==> bootstrap: $$rel -> lh-$$ns"; \
+	$(HELM) upgrade --install "$$rel" "charts/$$rel" -n "lh-$$ns" --reset-values --timeout 2m; \
+	rev="$$($(HELM) history "$$rel" -n "lh-$$ns" --max 1 -o json | sed -n 's/.*"revision":\([0-9][0-9]*\).*/\1/p')"; \
+	[ -n "$$rev" ] || { echo "ERROR: bootstrap: no revision for release $$rel" >&2; exit 1; }; \
+	job="$$rel-$$rev"; \
+	echo "==> bootstrap: waiting for job/$$job in lh-$$ns (up to $(BOOTSTRAP_TIMEOUT)s)"; \
+	state=""; t=0; \
+	while [ "$$t" -lt $(BOOTSTRAP_TIMEOUT) ]; do \
+	  conds="$$($(KUBECTL) -n "lh-$$ns" get job "$$job" -o jsonpath='{.status.conditions[?(@.status=="True")].type}' 2>/dev/null || true)"; \
+	  case " $$conds " in \
+	    *" Complete "*) state=Complete; break ;; \
+	    *" Failed "*) state=Failed; break ;; \
+	  esac; \
+	  sleep 2; t=$$((t + 2)); \
+	done; \
+	echo "==> bootstrap: job/$$job logs"; \
+	$(KUBECTL) -n "lh-$$ns" logs "job/$$job" --all-containers || \
+	  $(KUBECTL) -n "lh-$$ns" get pods -l "batch.kubernetes.io/job-name=$$job" -o wide || true; \
+	case "$$state" in \
+	  Complete) echo "==> bootstrap: job/$$job Complete" ;; \
+	  Failed) echo "ERROR: bootstrap: job/$$job Failed" >&2; exit 1 ;; \
+	  *) echo "ERROR: bootstrap: job/$$job did not finish within $(BOOTSTRAP_TIMEOUT)s" >&2; exit 1 ;; \
+	esac
 
 ## storage-check: helm test the S3 object store (SigV4 ListBuckets, prints names only).
 storage-check:

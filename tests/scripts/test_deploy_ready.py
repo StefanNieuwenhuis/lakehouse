@@ -59,8 +59,11 @@ def deploy_env(tmp_path):
 
 
 def make_deploy(env, *overrides):
+    # These tests cover the DEPLOY_READY loop only. An empty BOOTSTRAP_RELEASE
+    # keeps the bootstrap Job's helm/kubectl calls out of the log; that flow
+    # has its own tests in test_bootstrap.py (#11).
     return subprocess.run(
-        [MAKE, "-s", "-C", str(REPO_ROOT), "deploy", *overrides],
+        [MAKE, "-s", "-C", str(REPO_ROOT), "deploy", "BOOTSTRAP_RELEASE=", *overrides],
         check=False,
         env=env,
         capture_output=True,

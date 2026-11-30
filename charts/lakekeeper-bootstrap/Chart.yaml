@@ -1,0 +1,14 @@
+---
+# In-repo chart for the idempotent bootstrap Job (issue #11, ADR-0005,
+# ADR-0006). Owner: platform-engineer. Installed by `make bootstrap` (and so
+# last in `make deploy`) as release lakekeeper-bootstrap in namespace
+# lh-catalog. Every install or upgrade renders a new Job,
+# lakekeeper-bootstrap-<revision>, so each `make bootstrap` run executes the
+# steps once more; Helm removes the Job of the previous revision.
+apiVersion: v2
+name: lakekeeper-bootstrap
+description: Job in lh-catalog that creates bucket and warehouse lakehouse and bootstraps Lakekeeper.
+type: application
+version: 0.1.0
+# Lakekeeper version whose management API the Job calls (charts/lakekeeper).
+appVersion: "0.15.1"
