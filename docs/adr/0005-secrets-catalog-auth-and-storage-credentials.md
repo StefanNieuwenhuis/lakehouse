@@ -183,10 +183,11 @@ Context: the PR #65 review (#11) found that the bootstrap Job stores the S3 key 
      Only the S3 gateway Deployment mounts Secret `seaweedfs-s3-config` (`charts/seaweedfs/values.yaml`: `s3.existingConfigSecret`, and `filer.s3.enabled: false`). The master, volume and filer StatefulSets don't read the S3 identities, so they are not restarted. This step isn't a make target: rotation stays a manual sequence;
   4. `make bootstrap` (or `make deploy`) pushes the new pair to the warehouse. Run it right after step 3 (see "Rotation consequences").
 - **`make secrets ROTATE=s3` is an explicit opt-in, limited to the S3 Secrets (#66).** Decided by the user on 2026-11-30, after the PR #68 review.
-  - With `ROTATE=s3`, only these Secrets may differ from `.env.dev.sops`: `lh-storage/s3-credentials`, `lh-storage/seaweedfs-s3-config` and `lh-catalog/s3-credentials`. They are applied, and `make secrets` logs `rotated` for each one. It never prints values or digests of the old or new pair.
+  - With `ROTATE=s3`, only these Secrets may differ from `.env.dev.sops`: `lh-storage/s3-credentials`, `lh-storage/seaweedfs-s3-config` and `lh-catalog/s3-credentials`. Each S3 Secret whose value differs is applied and logged `rotated`; an S3 Secret that is equal is logged `unchanged`. `make secrets` never prints values or digests of the old or new pair.
   - Any other Secret that differs (`pg-lakekeeper` in either namespace, `lakekeeper-encryption-key`) still fails `make secrets` with the current refuse-and-recreate message, even with `ROTATE=s3`. The message names that Secret, and nothing is applied.
-  - Without `ROTATE`, the guard in `make secrets` is unchanged for every Secret, the S3 Secrets included: a differing in-cluster value fails with the refuse-and-recreate message, and nothing is applied.
-  - `scripts/secrets.sh` and `mk/deploy.mk` carry the change (platform-engineer, #66). `ROTATE` accepts only `s3`; any other value fails.
+  - Without `ROTATE`, the guard in `make secrets` is unchanged for every Secret, the S3 Secrets included: a differing in-cluster value fails with the refuse-and-recreate message, and nothing is applied. An empty `ROTATE` (what make passes when it is unset) counts as unset, so a plain `make secrets` and `make deploy` behave exactly as before.
+  - `scripts/secrets.sh` and `mk/deploy.mk` carry the change (platform-engineer, #66). `ROTATE` accepts only `s3`; any other non-empty value fails.
+  - `ROTATE=s3` is valid only on `make secrets`. `make deploy`, and every other target than `secrets`, refuses to run when `ROTATE` is set to a non-empty value. It prints a message that points to the rotation steps above and applies nothing. Reason: `make deploy` passes `ROTATE` to its `secrets` step and then runs `make bootstrap` before the user restarts SeaweedFS (step 3), so it would fail in the 403 window. This fails closed, like the rule for other `ROTATE` values.
 - **The bootstrap Job pushes the storage credential on every run (#66).** When warehouse `lakehouse` already exists, the Job sends the current key pair to Lakekeeper's storage-credential update endpoint and logs `storage credential: synced`.
   - The Job keeps no state. It stores no digest or other value derived from the keys, so it can't say whether the credential changed. Lakekeeper never returns a stored credential, so it can't compare either.
   - The push is idempotent. A second `make bootstrap` passes and syncs the same pair again.
@@ -203,6 +204,7 @@ Context: the PR #65 review (#11) found that the bootstrap Job stores the S3 key 
 - A key rotation needs no cluster rebuild and no manual Lakekeeper call.
 - **403 window.** From the SeaweedFS restart (step 3) until `make bootstrap` (step 4) has synced the credential, SeaweedFS accepts only the new pair, while Lakekeeper still signs with the old one. Every client request through remote signing gets 403 in that window, so step 4 follows step 3 at once. The order matters: `make bootstrap` before the restart fails, because the Job already uses the new pair against a SeaweedFS that still knows only the old one.
 - A forgotten `ROTATE=s3` is safe: `make secrets` refuses and applies nothing, and the cluster keeps the old pair.
+- `make deploy ROTATE=s3` is refused and applies nothing, so rotation can't skip the SeaweedFS restart.
 - Every bootstrap run makes one more management API call, and Lakekeeper checks the storage again.
 - Logs can't show whether a run changed the credential, only that it was synced.
 
