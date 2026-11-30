@@ -5,8 +5,8 @@
 #                  build, helm lint --strict, helm template, kubeconform -strict
 #                  -summary. Run by CI's helm-template job.
 #   lint-charts    every charts/* with each of its values*.yaml: helm dependency
-#                  build, helm template, kube-linter (requests/limits policy in
-#                  $(KUBE_LINTER_CONFIG)). Run by `make lint`.
+#                  build, helm template, kube-linter (requests/limits and image
+#                  digest policies in $(KUBE_LINTER_CONFIG)). Run by `make lint`.
 #   test-charts    runs both checks on the fixture charts in tests/fixtures/charts/
 #                  and asserts which pass and which fail, and why. Run by `make test`.
 #   check-helm, check-kubeconform, check-kube-linter
@@ -41,7 +41,7 @@ KUBERNETES_VERSION  := 1.36.0
 K8S_SCHEMAS_SHA     := e62c03bd5a52fd34ff6ac28d083e2a300e0ae7c1
 # datreeio/CRDs-catalog, pinned to a commit. Verified 2026-11-28.
 CRDS_CATALOG_SHA    := b50f3fbc45169a14b6d2d3f767b32fd96ef4a3fa
-# kube-linter config holding the requests/limits policy.
+# kube-linter config holding the requests/limits and image digest policies.
 KUBE_LINTER_CONFIG  := tests/charts/kube-linter.yaml
 
 # SHA-256 of the release archives: get.helm.sh/*.sha256sum, kubeconform's
@@ -94,7 +94,7 @@ check-kube-linter:
 helm-template: check-helm check-kubeconform
 	@$(CHART_CHECK) template $(CHART_DIRS)
 
-## lint-charts: kube-linter requests/limits policy on every chart's rendered output.
+## lint-charts: kube-linter requests/limits and image digest policies on every chart's rendered output.
 lint-charts: check-helm check-kube-linter
 	@$(CHART_CHECK) policy $(CHART_DIRS)
 

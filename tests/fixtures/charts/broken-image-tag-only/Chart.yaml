@@ -1,0 +1,8 @@
+---
+# Test fixture for make test-charts (#58). Tag-only image (no digest) in containers; the image digest policy must fail.
+apiVersion: v2
+name: broken-image-tag-only
+description: Tag-only image (no digest) in containers; the image digest policy must fail.
+type: application
+version: 0.1.0
+appVersion: "1.0.0"

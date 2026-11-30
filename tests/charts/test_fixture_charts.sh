@@ -67,6 +67,30 @@ expect missing_limits_fails_lint_charts_policy policy broken-missing-limits fail
   'ci-nightly batch/v1, Kind=CronJob) container "prepare" has memory limit 0' \
   "found 3 lint errors"
 
+# AC (#58): an image not pinned by sha256 digest fails the lint-charts policy,
+# in containers, in initContainers and in a helm.sh/hook: test Pod. Each
+# fixture is schema-valid and sets requests/limits, so only the image digest
+# check fires ("found 1 lint errors").
+expect image_tag_only_is_schema_valid template broken-image-tag-only pass \
+  "Valid: 1, Invalid: 0"
+expect image_tag_only_in_containers_fails_lint_charts_policy policy broken-image-tag-only fail \
+  'container "web" is using an invalid container image, "busybox:1.37.0"' \
+  "check: image-pinned-by-digest" \
+  "found 1 lint errors"
+# ADR-0003 asks for tag AND digest, so a digest-only image fails as well.
+expect image_digest_only_without_tag_fails_lint_charts_policy policy broken-image-digest-only fail \
+  'container "web" is using an invalid container image, "busybox@sha256:a7dbc319b1438115a207e11930dc4bb3e643dcb3ec0bdd694bb36cd8fad289ec"' \
+  "check: image-pinned-by-digest" \
+  "found 1 lint errors"
+expect image_latest_in_init_containers_fails_lint_charts_policy policy broken-image-latest-init fail \
+  'container "wait" is using an invalid container image, "busybox:latest"' \
+  "check: image-pinned-by-digest" \
+  "found 1 lint errors"
+expect image_unpinned_in_helm_test_pod_fails_lint_charts_policy policy broken-image-test-hook fail \
+  'ci-test-connection /v1, Kind=Pod) The container "curl" is using an invalid container image, "curlimages/curl:latest"' \
+  "check: image-pinned-by-digest" \
+  "found 1 lint errors"
+
 # AC: an unknown field on a CRD-backed resource fails kubeconform, using the
 # schema from the pinned datreeio CRDs-catalog.
 expect crd_unknown_field_fails_helm_template template broken-crd-unknown-field fail \
