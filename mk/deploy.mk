@@ -11,10 +11,12 @@
 #   undeploy   take the cluster lock, then `helm uninstall -n lh-<ns>` every
 #              release in DEPLOY_RELEASES in reverse order, deleting the
 #              release's UNDEPLOY_TEST_PODS right after it.
-#   secrets    take the cluster lock, ensure the age key and .env.dev.sops,
-#              and apply each value only to the namespaces that consume it
+#   secrets    install the pinned sops, age and age-keygen into $(TOOLS_DIR)
+#              (check-sops, check-age; #50, #54), take the cluster lock,
+#              ensure the age key and .env.dev.sops, and apply each value only to the namespaces that consume it
 #              (scripts/secrets.sh, ADR-0005).
-#   secrets-verify  take the cluster lock and print, per Secret key, the
+#   secrets-verify  install the same pinned tools, take the cluster lock
+#              and print, per Secret key, the
 #              sha256 of the in-cluster and the file value and whether they
 #              match. Never prints a value.
 #   bootstrap  take the cluster lock and run the bootstrap Job in lh-catalog.
@@ -89,7 +91,11 @@ endef
 REQUIRE_LOCK = @$(CLUSTER_LOCK) held || { echo "ERROR: $@ is internal; run it through its public target, which takes the cluster lock" >&2; exit 1; }
 
 # scripts/secrets.sh gets the pinned sops/age versions (infra/minikube/versions.mk)
-# and finds them on PATH or in $(TOOLS_DIR).
+# and finds them on PATH or in $(TOOLS_DIR). SECRETS_TOOLS (mk/lint.mk, #50)
+# put them there first, so a clean checkout or fresh worktree needs no manual
+# install (#54). They run before the cluster lock is taken, so a download
+# never holds the lock; the script still checks the exact versions.
+SECRETS_TOOLS := check-sops check-age
 SECRETS_ENV = SOPS_VERSION="$(SOPS_VERSION)" AGE_VERSION="$(AGE_VERSION)" \
               KUBE_CONTEXT="$(MINIKUBE_PROFILE)" CLUSTER_LOCK="$(CLUSTER_LOCK)" \
               PATH="$(TOOLS_DIR):$$PATH"
@@ -107,11 +113,11 @@ undeploy:
 	@$(CLUSTER_LOCK) with undeploy -- $(SUBMAKE) undeploy-locked
 
 ## secrets: create/extend .env.dev.sops and apply its Secrets to their lh- namespaces.
-secrets:
+secrets: $(SECRETS_TOOLS)
 	@$(CLUSTER_LOCK) with secrets -- $(SUBMAKE) secrets-locked
 
 ## secrets-verify: sha256 of each in-cluster Secret key vs .env.dev.sops (digests only).
-secrets-verify:
+secrets-verify: $(SECRETS_TOOLS)
 	@$(CLUSTER_LOCK) with secrets-verify -- $(SUBMAKE) secrets-verify-locked
 
 ## bootstrap: run the bootstrap Job in lh-catalog (skeleton).
