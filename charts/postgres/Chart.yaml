@@ -1,0 +1,12 @@
+---
+# In-repo chart for the CNPG Postgres Cluster (ADR-0004, issue #9).
+# Owner: platform-engineer. Installed by `make deploy` as release postgres in
+# namespace lh-storage. Needs the CNPG operator (charts/cnpg-operator, #8) and
+# the pg-lakekeeper Secret from `make secrets` (#6, ADR-0005).
+apiVersion: v2
+name: postgres
+description: One CloudNativePG Postgres 17 Cluster in lh-storage, with a database and role per consumer.
+type: application
+version: 0.1.0
+# Postgres version of the operand image in values.yaml (ADR-0003 amendment).
+appVersion: "17.11"

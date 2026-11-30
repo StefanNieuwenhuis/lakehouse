@@ -1,8 +1,11 @@
 # mk/deploy.mk - owner: platform-engineer (ADR-0006).
-# Targets: secrets, secrets-verify, deploy, undeploy, bootstrap, storage-check.
+# Targets: secrets, secrets-verify, deploy, undeploy, bootstrap, storage-check,
+#          postgres-check.
 #
 #   deploy     take the cluster lock, run `secrets`, install every release in
-#              DEPLOY_RELEASES in order, then run `bootstrap`.
+#              DEPLOY_RELEASES in order (waiting for any DEPLOY_READY
+#              resource of a release before the next one), then run
+#              `bootstrap`.
 #   undeploy   take the cluster lock, then `helm uninstall -n lh-<ns>` every
 #              release in DEPLOY_RELEASES in reverse order.
 #   secrets    take the cluster lock, ensure the age key and .env.dev.sops,
@@ -17,6 +20,11 @@
 #              test in lh-storage: a short-lived pod lists buckets path-style
 #              with SigV4 (keys by secretKeyRef) and prints only the HTTP
 #              status codes and bucket names (#7).
+#   postgres-check  take the cluster lock and run `helm test postgres -n
+#              lh-storage`: a Pod in lh-catalog connects to
+#              postgres-rw.lh-storage.svc.cluster.local with the lh-catalog
+#              copy of the lakekeeper password (secretKeyRef, never printed),
+#              runs `select 1` and prints the encoding of database lakekeeper.
 #
 # Cluster lock: every target here runs through `scripts/cluster-lock.sh with`,
 # a host-wide lock shared by all worktrees. Nested targets (`deploy` running
@@ -30,11 +38,20 @@ SUBMAKE      := $(MAKE) --no-print-directory
 # Ordered list of <release>:<ns> pairs, in install (dependency) order. The
 # chart is charts/<release>, the namespace is lh-<ns>. Chart issues append
 # here, for example (ADR-0006): cnpg-operator:ops postgres:storage
-# seaweedfs:storage lakekeeper:catalog.
+# seaweedfs:storage lakekeeper:catalog. One entry per line, so parallel chart
+# issues don't conflict.
 DEPLOY_RELEASES := cnpg-operator:ops
 DEPLOY_RELEASES += seaweedfs:storage
+DEPLOY_RELEASES += postgres:storage
+
+# Readiness waits for custom resources that `helm --wait` doesn't judge (it
+# returns as soon as a CNPG Cluster exists). One <release>=<kind>/<name> per
+# line; deploy waits for condition Ready on it in lh-<ns> right after that
+# release is installed, before the next release.
+DEPLOY_READY := postgres=cluster/postgres
 
 HELM ?= helm
+KUBECTL ?= kubectl
 SECRETS_SCRIPT ?= scripts/secrets.sh
 
 # $(call reverse,<words>): the words in reverse order.
@@ -66,6 +83,7 @@ SECRETS_ENV = SOPS_VERSION="$(SOPS_VERSION)" AGE_VERSION="$(AGE_VERSION)" \
 
 .PHONY: secrets secrets-verify deploy undeploy bootstrap secrets-locked secrets-verify-locked deploy-locked undeploy-locked bootstrap-locked
 .PHONY: storage-check storage-check-locked
+.PHONY: postgres-check postgres-check-locked
 
 ## deploy: secrets, every release in DEPLOY_RELEASES in order, then bootstrap.
 deploy:
@@ -87,6 +105,10 @@ secrets-verify:
 bootstrap:
 	@$(CLUSTER_LOCK) with bootstrap -- $(SUBMAKE) bootstrap-locked
 
+## postgres-check: helm test pod in lh-catalog runs `select 1` and the lakekeeper encoding check.
+postgres-check:
+	@$(CLUSTER_LOCK) with postgres-check -- $(SUBMAKE) postgres-check-locked
+
 deploy-locked:
 	$(REQUIRE_LOCK)
 	@$(SUBMAKE) secrets
@@ -98,6 +120,12 @@ deploy-locked:
 	  echo "==> deploy: $$rel -> lh-$$ns"; \
 	  $(HELM) dependency build --skip-refresh "charts/$$rel"; \
 	  $(HELM) upgrade --install "$$rel" "charts/$$rel" -n "lh-$$ns" --wait --timeout 10m; \
+	  for w in $(DEPLOY_READY); do \
+	    if [ "$${w%%=*}" = "$$rel" ]; then \
+	      echo "==> deploy: waiting for $${w#*=} Ready in lh-$$ns"; \
+	      $(KUBECTL) -n "lh-$$ns" wait --for=condition=Ready "$${w#*=}" --timeout 10m; \
+	    fi; \
+	  done; \
 	done
 	@$(SUBMAKE) bootstrap
 
@@ -132,3 +160,11 @@ storage-check-locked:
 	$(REQUIRE_LOCK)
 	@echo "==> storage-check: helm test seaweedfs -n lh-storage"
 	@$(HELM) test seaweedfs -n lh-storage --logs --timeout 3m
+
+postgres-check-locked:
+	$(REQUIRE_LOCK)
+	@# helm test --logs only looks in the release namespace, so the log of the
+	@# lh-catalog Pod is read with kubectl. The Completed Pod stays until the
+	@# next run (hook-delete-policy before-hook-creation); it holds no quota.
+	$(HELM) test postgres -n lh-storage --timeout 3m
+	$(KUBECTL) -n lh-catalog logs pod/postgres-check

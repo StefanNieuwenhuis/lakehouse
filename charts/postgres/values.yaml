@@ -1,0 +1,74 @@
+---
+# Values for charts/postgres. Decisions: ADR-0004 (Postgres via CNPG),
+# ADR-0005 (credentials), ADR-0006 (namespaces, sizing).
+
+# Namespace of the Cluster. Every resource sets it explicitly, so CI's
+# `helm template ci charts/postgres` (no -n) renders the same output.
+namespace: lh-storage
+
+cluster:
+  # Services: <name>-rw, <name>-ro, <name>-r in lh-storage. Clients use the
+  # full DNS name, postgres-rw.lh-storage.svc.cluster.local.
+  name: postgres
+  instances: 1
+  # Pinned by exact tag and index digest (ADR-0003 amendment, #9). Verified
+  # multi-arch (linux/amd64, linux/arm64) with docker buildx imagetools inspect.
+  # The template renders <repository>:<tag>@<digest> as spec.imageName.
+  # The check Pod (helm test) uses the same image for psql.
+  image:
+    repository: ghcr.io/cloudnative-pg/postgresql
+    tag: "17.11-standard-trixie"
+    digest: "sha256:b310491521ece4ec0f5a44008ac607352e96bff20883833d0acd833d80d26c5b"
+    pullPolicy: IfNotPresent
+
+  # Instance pod, and also the CNPG bootstrap Jobs (initdb), which reuse these
+  # resources. Limits 1 CPU / 1 GiB (ADR-0004, ADR-0006). The lh-storage quota
+  # (limits 3 / 4608Mi, requests 2 / 3Gi) fits SeaweedFS (1 / 2Gi) plus the
+  # instance plus one init Job at the same time.
+  resources:
+    requests:
+      cpu: 250m
+      memory: 512Mi
+    limits:
+      cpu: "1"
+      memory: 1Gi
+
+  # PVC on minikube's default StorageClass (ADR-0004).
+  storage:
+    size: 5Gi
+    storageClass: standard
+
+# Database created by the initdb bootstrap, owned by its role. The encoding is
+# set explicitly: with SQL_ASCII, Lakekeeper's first migration fails (spike #3,
+# finding C3).
+bootstrap:
+  database: lakekeeper
+  owner: lakekeeper
+  encoding: UTF8
+  # Collation and ctype stay at CNPG's default (C), which works with any
+  # encoding and has stable sort order across glibc updates.
+  # kubernetes.io/basic-auth Secret from `make secrets` (keys username and
+  # password). CNPG generates no password of its own, so it survives a redeploy.
+  secretName: pg-lakekeeper
+
+# Managed roles: one per consumer (ADR-0004). The password comes only from the
+# named Secret in lh-storage; CNPG keeps the role's password in sync with it.
+managedRoles:
+  - name: lakekeeper
+    passwordSecret: pg-lakekeeper
+
+# `helm test postgres -n lh-storage` (make postgres-check): a short-lived Pod in
+# lh-catalog that connects to <cluster>-rw by its full DNS name with the
+# lh-catalog copy of the password (secretKeyRef, never printed) and runs
+# `select 1` plus the encoding check for the database.
+check:
+  namespace: lh-catalog
+  secretName: pg-lakekeeper
+  database: lakekeeper
+  resources:
+    requests:
+      cpu: 50m
+      memory: 64Mi
+    limits:
+      cpu: 250m
+      memory: 128Mi
