@@ -1,0 +1,18 @@
+[project]
+name = "lakehouse-smoke-phase1"
+version = "0.0.0"
+description = "Phase 1 smoke Job image (issue #12): PyIceberg round trips through Lakekeeper remote signing."
+requires-python = "==3.12.*"
+# Exact pin (ADR-0003). PyIceberg 0.12.0 is the version spike #3 verified
+# (ADR-0005 amendment). A bump keeps PYICEBERG_MAX_WORKERS=1 in force until
+# ADR-0005 is amended. s3fs brings fsspec, the FileIO used for remote signing.
+# The image installs this with `uv sync --frozen` from the uv.lock next to it.
+dependencies = [
+    "pyiceberg[pyarrow,s3fs]==0.12.0",
+]
+
+[tool.uv]
+# Not an installable package; the image runs the scripts in this directory.
+package = false
+# Same uv as the repo root and the image (Dockerfile).
+required-version = "==0.11.6"
