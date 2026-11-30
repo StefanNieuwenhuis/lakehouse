@@ -3,6 +3,9 @@
 # consumer namespace, so it reads the lh-catalog copy of the password: a
 # successful login proves that copy matches the lh-storage copy CNPG uses.
 # PGPASSWORD comes only from secretKeyRef; nothing prints it.
+# Delete policy before-hook-creation only: hook-succeeded would delete the Pod
+# before `make postgres-check` reads its log, since `helm test --logs` looks
+# only in the release namespace. `make undeploy` deletes it by name (#47).
 apiVersion: v1
 kind: Pod
 metadata:
@@ -31,9 +34,15 @@ spec:
         - /bin/sh
         - -ec
         - |
+          # Plain assignments, so `sh -e` sees a failing psql (#47); inside
+          # an echo argument its exit status is lost.
           echo "host: $PGHOST db: $PGDATABASE"
-          echo "select 1: $(psql -X -tA -v ON_ERROR_STOP=1 -c 'select 1')"
-          echo "encoding: $(psql -X -tA -v ON_ERROR_STOP=1 -c "select pg_encoding_to_char(encoding) from pg_database where datname = '{{ $c.database }}'")"
+          one=$(psql -X -tA -v ON_ERROR_STOP=1 -c 'select 1')
+          echo "select 1: $one"
+          enc=$(psql -X -tA -v ON_ERROR_STOP=1 -c "select pg_encoding_to_char(encoding) from pg_database where datname = '{{ $c.database }}'")
+          echo "encoding: $enc"
+          [ "$one" = 1 ] || { echo "FAIL: select 1 returned '$one'" >&2; exit 1; }
+          [ "$enc" = {{ .Values.bootstrap.encoding | quote }} ] || { echo "FAIL: encoding '$enc', want {{ .Values.bootstrap.encoding }}" >&2; exit 1; }
       env:
         - name: PGHOST
           value: {{ include "postgres.rwHost" . | quote }}
