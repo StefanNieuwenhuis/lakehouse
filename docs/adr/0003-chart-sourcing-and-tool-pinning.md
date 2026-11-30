@@ -158,7 +158,7 @@ Lakekeeper publishes no OCI artifact for its chart. Under the OCI sourcing rule 
 
 ### Upstream helm-test Pod: safety net
 
-Today kube-linter (`make lint-charts`) checks only requests and limits. A returning upstream Pod fails that check only while it has no resources. If upstream adds resources but keeps `curl:latest`, nothing fails. A follow-up test-engineer issue adds a CI check that fails on any rendered image without an `@sha256` digest. Until it lands, the re-check rule above is the only guard.
+Today kube-linter (`make lint-charts`) checks only requests and limits. A returning upstream Pod fails that check only while it has no resources. If upstream adds resources but keeps `curl:latest`, nothing fails. Issue #58 (test-engineer) adds a CI check that fails on any rendered image without an `@sha256` digest. Until it lands, the re-check rule above is the only guard.
 
 ### Template overrides in other wrapper charts
 
