@@ -1,0 +1,10 @@
+S3 object store (SeaweedFS {{ .Chart.AppVersion }}) is installed in {{ .Release.Namespace }}.
+
+S3 gateway (ClusterIP Service seaweedfs-s3, port {{ .Values.seaweedfs.s3.port }}):
+  http://seaweedfs-s3.{{ .Release.Namespace }}.svc.cluster.local:{{ .Values.seaweedfs.s3.port }}
+Path-style addressing, SigV4, region {{ .Values.s3Check.region }}. Identities come from Secret {{ .Values.seaweedfs.s3.existingConfigSecret }}.
+
+PVCs: master {{ .Values.seaweedfs.master.data.size }}, volume {{ (index .Values.seaweedfs.volume.dataDirs 0).size }}, filer {{ .Values.seaweedfs.filer.data.size }} (StorageClass standard, not expandable).
+
+Check it with:
+  make storage-check

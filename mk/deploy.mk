@@ -1,5 +1,5 @@
 # mk/deploy.mk - owner: platform-engineer (ADR-0006).
-# Targets: secrets, secrets-verify, deploy, undeploy, bootstrap.
+# Targets: secrets, secrets-verify, deploy, undeploy, bootstrap, storage-check.
 #
 #   deploy     take the cluster lock, run `secrets`, install every release in
 #              DEPLOY_RELEASES in order, then run `bootstrap`.
@@ -13,6 +13,10 @@
 #              match. Never prints a value.
 #   bootstrap  take the cluster lock and run the bootstrap Job in lh-catalog.
 #              Skeleton; a later chart issue fills it.
+#   storage-check  take the cluster lock and run the seaweedfs chart's helm
+#              test in lh-storage: a short-lived pod lists buckets path-style
+#              with SigV4 (keys by secretKeyRef) and prints only the HTTP
+#              status codes and bucket names (#7).
 #
 # Cluster lock: every target here runs through `scripts/cluster-lock.sh with`,
 # a host-wide lock shared by all worktrees. Nested targets (`deploy` running
@@ -28,6 +32,7 @@ SUBMAKE      := $(MAKE) --no-print-directory
 # here, for example (ADR-0006): cnpg-operator:ops postgres:storage
 # seaweedfs:storage lakekeeper:catalog.
 DEPLOY_RELEASES := cnpg-operator:ops
+DEPLOY_RELEASES += seaweedfs:storage
 
 HELM ?= helm
 SECRETS_SCRIPT ?= scripts/secrets.sh
@@ -60,6 +65,7 @@ SECRETS_ENV = SOPS_VERSION="$(SOPS_VERSION)" AGE_VERSION="$(AGE_VERSION)" \
               PATH="$(TOOLS_DIR):$$PATH"
 
 .PHONY: secrets secrets-verify deploy undeploy bootstrap secrets-locked secrets-verify-locked deploy-locked undeploy-locked bootstrap-locked
+.PHONY: storage-check storage-check-locked
 
 ## deploy: secrets, every release in DEPLOY_RELEASES in order, then bootstrap.
 deploy:
@@ -117,3 +123,12 @@ secrets-verify-locked:
 bootstrap-locked:
 	$(REQUIRE_LOCK)
 	@echo "==> bootstrap: skeleton, no bootstrap Job yet"
+
+## storage-check: helm test the S3 object store (SigV4 ListBuckets, prints names only).
+storage-check:
+	@$(CLUSTER_LOCK) with storage-check -- $(SUBMAKE) storage-check-locked
+
+storage-check-locked:
+	$(REQUIRE_LOCK)
+	@echo "==> storage-check: helm test seaweedfs -n lh-storage"
+	@$(HELM) test seaweedfs -n lh-storage --logs --timeout 3m

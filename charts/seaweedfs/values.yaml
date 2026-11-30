@@ -1,0 +1,119 @@
+---
+# Values for the S3 object store (seaweedfs/seaweedfs 4.55.0), issue #7.
+# Decisions: ADR-0002 (object store), ADR-0003 (pinning), ADR-0005 (S3
+# credentials), ADR-0006 (lh-storage, sizing). Overrides found by spike #3
+# (finding C6) are marked "C6".
+#
+# S3 gateway for other components (#11, #17, Lakekeeper, Trino):
+#   http://seaweedfs-s3.lh-storage.svc.cluster.local:8333
+#   ClusterIP Service seaweedfs-s3, port 8333 (name swfs-s3). Path-style
+#   addressing, SigV4, region us-east-1, static keys (ADR-0002, ADR-0005).
+#
+# Resource budget (ADR-0002): limits summed over all pods <= 1 CPU / 2 GiB.
+#   master 200m/256Mi + volume 300m/768Mi + filer 250m/512Mi + s3 250m/512Mi
+#   = 1000m / 2048Mi. Requests: 250m / 640Mi. The helm test pod (s3Check,
+#   100m/64Mi) runs only during `make storage-check`.
+#
+# PVCs (lh-storage quota: 8 PVCs, 64Gi): master 1Gi, volume 50Gi, filer 2Gi
+# = 53Gi. minikube's `standard` StorageClass can't expand a PVC, so a size
+# change means recreating the volume StatefulSet and its PVC (data loss).
+
+seaweedfs:
+  global:
+    seaweedfs:
+      # The chart's ClusterRole lets the filer and S3 pods read pods/services
+      # cluster-wide; nothing in this setup uses it, so keep RBAC out.
+      createClusterRole: false
+      # The filer and S3 pods don't call the Kubernetes API.
+      automountServiceAccountToken: false
+      # loggingLevel stays at the chart default (1). At >= 3 the S3 gateway
+      # logs the access key ID at startup (spike #3, finding C7).
+
+  # ADR-0003: chrislusf/seaweedfs:4.55 pinned by tag and index digest. The
+  # chart composes "<name>:<tag>", so the digest rides along in the tag (C6).
+  image:
+    tag: "4.55@sha256:7ca46aeae2f223b37e5d91593c17ab37738eec6df6ab69b48a0487f7643342b9"
+
+  master:
+    replicas: 1
+    # Small volumes, so the 50Gi volume PVC holds enough of them for one
+    # collection per bucket.
+    volumeSizeLimitMB: 256
+    data:
+      type: persistentVolumeClaim
+      size: 1Gi
+      storageClass: standard
+    logs:
+      type: emptyDir
+    resources:
+      requests: {cpu: 50m, memory: 128Mi}
+      limits: {cpu: 200m, memory: 256Mi}
+
+  volume:
+    replicas: 1
+    dataDirs:
+      - name: data1
+        type: persistentVolumeClaim
+        size: 50Gi
+        storageClass: standard
+        maxVolumes: 0
+    logs:
+      type: emptyDir
+    # C6: the hook renders for PVC data dirs and uses alpine/k8s:1.28.4 with
+    # no digest. minikube's `standard` StorageClass has
+    # allowVolumeExpansion: false, so a resize can't happen anyway.
+    resizeHook:
+      enabled: false
+    resources:
+      requests: {cpu: 100m, memory: 256Mi}
+      limits: {cpu: 300m, memory: 768Mi}
+
+  filer:
+    replicas: 1
+    # Embedded filer store: leveldb2 (chart default WEED_LEVELDB2_ENABLED),
+    # on its own PVC.
+    data:
+      type: persistentVolumeClaim
+      size: 2Gi
+      storageClass: standard
+    logs:
+      type: emptyDir
+    # C6: S3 runs as its own gateway Deployment below, not inside the filer.
+    s3:
+      enabled: false
+    resources:
+      requests: {cpu: 50m, memory: 128Mi}
+      limits: {cpu: 250m, memory: 512Mi}
+
+  s3:
+    enabled: true
+    replicas: 1
+    port: 8333
+    # C6: the Lance Namespace port (9101) is not needed.
+    lancePort: 0
+    # ADR-0005: identities come only from the Secret seaweedfs-s3-config
+    # (key seaweedfs_s3_config, identity JSON) that `make secrets` places in
+    # lh-storage. The chart mounts it; no credential is rendered.
+    enableAuth: true
+    existingConfigSecret: seaweedfs-s3-config
+    # Path-style only (ADR-0002): no virtual-host domain.
+    domainName: ""
+    logs:
+      type: emptyDir
+    resources:
+      requests: {cpu: 50m, memory: 128Mi}
+      limits: {cpu: 250m, memory: 512Mi}
+
+# Helm test pod (`make storage-check`, templates/tests/). Lists buckets
+# path-style with SigV4 through curl, with the keys from Secret
+# s3-credentials by secretKeyRef, and prints only the bucket names and the
+# HTTP status codes. Same pinned image as the servers (it ships curl 8.x
+# with --aws-sigv4), so no extra image is pulled: the template renders
+# "<imageRepository>:<seaweedfs.image.tag>", so the digest is set once above.
+s3Check:
+  imageRepository: chrislusf/seaweedfs
+  credentialsSecret: s3-credentials
+  region: us-east-1
+  resources:
+    requests: {cpu: 50m, memory: 32Mi}
+    limits: {cpu: 100m, memory: 64Mi}

@@ -1,0 +1,19 @@
+---
+# Wrapper chart for the S3 object store, SeaweedFS (ADR-0002, ADR-0003,
+# issue #7). Owner: platform-engineer. Installed by `make deploy` as release
+# seaweedfs in namespace lh-storage.
+apiVersion: v2
+name: seaweedfs
+description: S3 object store (SeaweedFS master, volume, filer and S3 gateway) in lh-storage.
+type: application
+version: 0.1.0
+# SeaweedFS version shipped by seaweedfs/seaweedfs 4.55.0.
+appVersion: "4.55"
+# seaweedfs/seaweedfs 4.55.0, pulled from the project's OCI registry. Same
+# package contents as https://seaweedfs.github.io/seaweedfs/helm (ADR-0003;
+# extracted trees compared with `diff -r`, identical), but `helm dependency
+# build` needs no `helm repo add`, locally or in CI.
+dependencies:
+  - name: seaweedfs
+    version: 4.55.0
+    repository: oci://ghcr.io/seaweedfs

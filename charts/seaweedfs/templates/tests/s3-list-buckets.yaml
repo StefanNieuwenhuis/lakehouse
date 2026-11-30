@@ -1,0 +1,72 @@
+---
+# Helm test (issue #7), run by `make storage-check` (`helm test --logs`).
+# Lists buckets on the S3 gateway, path-style, signed with SigV4 by curl's
+# --aws-sigv4. The keys come from Secret {{ .Values.s3Check.credentialsSecret }}
+# by secretKeyRef and reach curl through a config file on stdin (`-K -`),
+# so they are never in argv, never echoed, and xtrace is off. The pod prints
+# only the HTTP status codes and the bucket names.
+# It also checks that an unsigned request is refused (403).
+apiVersion: v1
+kind: Pod
+metadata:
+  name: {{ .Release.Name }}-s3-list-buckets
+  namespace: {{ .Release.Namespace }}
+  labels:
+    app.kubernetes.io/name: seaweedfs
+    app.kubernetes.io/instance: {{ .Release.Name }}
+    app.kubernetes.io/component: s3-check
+  annotations:
+    helm.sh/hook: test
+    helm.sh/hook-delete-policy: before-hook-creation
+spec:
+  restartPolicy: Never
+  automountServiceAccountToken: false
+  enableServiceLinks: false
+  securityContext:
+    runAsNonRoot: true
+    runAsUser: 65534
+    runAsGroup: 65534
+    seccompProfile:
+      type: RuntimeDefault
+  containers:
+    - name: s3-list-buckets
+      image: {{ printf "%s:%s" .Values.s3Check.imageRepository .Values.seaweedfs.image.tag | quote }}
+      imagePullPolicy: IfNotPresent
+      securityContext:
+        allowPrivilegeEscalation: false
+        readOnlyRootFilesystem: true
+        capabilities:
+          drop: ["ALL"]
+      env:
+        - name: S3_ENDPOINT
+          value: "http://seaweedfs-s3.{{ .Release.Namespace }}.svc.cluster.local:{{ .Values.seaweedfs.s3.port }}"
+        - name: S3_REGION
+          value: {{ .Values.s3Check.region | quote }}
+        - name: AWS_ACCESS_KEY_ID
+          valueFrom:
+            secretKeyRef:
+              name: {{ .Values.s3Check.credentialsSecret }}
+              key: access-key-id
+        - name: AWS_SECRET_ACCESS_KEY
+          valueFrom:
+            secretKeyRef:
+              name: {{ .Values.s3Check.credentialsSecret }}
+              key: secret-access-key
+      command: ["/bin/sh", "-c"]
+      args:
+        - |
+          set -eu
+          anon="$(curl -s -o /dev/null -w '%{http_code}' "$S3_ENDPOINT/")"
+          echo "unsigned ListBuckets: HTTP $anon"
+          [ "$anon" = 403 ] || { echo "FAIL: unsigned request was not refused"; exit 1; }
+          body="$(printf 'user = "%s:%s"\n' "$AWS_ACCESS_KEY_ID" "$AWS_SECRET_ACCESS_KEY" \
+            | curl -s -K - --aws-sigv4 "aws:amz:$S3_REGION:s3" \
+                -w '\nHTTP_STATUS=%{http_code}' "$S3_ENDPOINT/")"
+          code="${body##*HTTP_STATUS=}"
+          echo "SigV4 ListBuckets (path-style, $S3_ENDPOINT/): HTTP $code"
+          [ "$code" = 200 ] || { echo "FAIL: signed ListBuckets did not return 200"; exit 1; }
+          names="$(printf '%s' "$body" | tr '<' '\n' | sed -n 's/^Name>//p')"
+          echo "buckets ($(printf '%s' "$names" | grep -c . || true)):"
+          if [ -n "$names" ]; then printf '%s\n' "$names" | sed 's/^/  - /'; else echo "  (none)"; fi
+      resources:
+        {{- toYaml .Values.s3Check.resources | nindent 8 }}

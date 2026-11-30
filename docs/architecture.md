@@ -49,7 +49,7 @@ All images are pinned by tag and digest, and all have linux/arm64 variants. The 
 
 | Namespace | Phase created | Contents | Quota limits CPU / memory | Quota requests CPU / memory |
 |---|---|---|---|---|
-| `lh-storage` | 1 | SeaweedFS, CNPG Postgres | 3 / 4.5 GiB (8 PVCs, 40 GiB) | 2 / 3 GiB |
+| `lh-storage` | 1 | SeaweedFS, CNPG Postgres | 3 / 4.5 GiB (8 PVCs, 64 GiB) | 2 / 3 GiB |
 | `lh-catalog` | 1 | Lakekeeper, migration and bootstrap Jobs | 2 / 2 GiB | 1 / 1 GiB |
 | `lh-ops` | 1 | CNPG operator, smoke Jobs | 2.5 / 2.5 GiB | 1 / 1.5 GiB |
 | `lh-compute` | 2 | Trino, later Spark | set in Phase 2 | set in Phase 2 |
