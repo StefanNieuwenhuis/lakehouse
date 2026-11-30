@@ -295,9 +295,13 @@ def heredoc_parts(command):
             block("a heredoc cannot be inspected safely.")
         match = matches[0]
         delimiter = tokens[openers[0] + 1]
-        if not delimiter or delimiter != (match[2] or match[3] or match[4]).lstrip("\\"):
+        if not delimiter or delimiter != (match[2] or match[3] or match[4]).lstrip(
+            "\\"
+        ):
             block("a heredoc delimiter cannot be inspected safely.")
-        quoted = match[2] is not None or match[3] is not None or match[4].startswith("\\")
+        quoted = (
+            match[2] is not None or match[3] is not None or match[4].startswith("\\")
+        )
         strip_tabs = bool(match[1])
         body = []
         i += 1
@@ -696,10 +700,13 @@ def check_line(command, ctx, depth=0):
             # All other consumers, including shells and pipes to shells, are
             # inspected as commands rather than risking a false allow.
             sinks = [
-                (os.path.basename(c[0]) == "git" and "commit" in c and
-                 "-F" in c and "-" in c)
-                or (os.path.basename(c[0]) == "gh" and
-                    "--body-file" in c and "-" in c)
+                (
+                    os.path.basename(c[0]) == "git"
+                    and "commit" in c
+                    and "-F" in c
+                    and "-" in c
+                )
+                or (os.path.basename(c[0]) == "gh" and "--body-file" in c and "-" in c)
                 for c in commands
             ]
             if not (len(commands) == 1 and sinks[0]):

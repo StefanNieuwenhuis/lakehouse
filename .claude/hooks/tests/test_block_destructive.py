@@ -309,6 +309,9 @@ class MessageDataTest(GuardTestCase):
             "The text $(helm uninstall x) is literal here.\nEOF"
         )
 
+    def test_secret_paths_in_message_data_remain_blocked(self):
+        self.assertBlocked("gh issue create --body-file - <<'EOF'\n.env.dev.sops\nEOF")
+
     def test_real_calls_after_heredoc_and_in_shell_scripts_block(self):
         for cmd in (
             "git commit -F - <<'EOF'\nhelm uninstall x\nEOF\nhelm uninstall x",
