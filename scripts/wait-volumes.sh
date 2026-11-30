@@ -87,7 +87,7 @@ timeout_error() {
 }
 
 while :; do
-  left="$(pending)"
+  left="$(set -e; pending)"
   [ -n "$left" ] || { echo "==> wait-volumes: no released volumes left in $namespace"; exit 0; }
   remaining=$((deadline - SECONDS))
   if (( remaining <= 0 )); then timeout_error; fi
