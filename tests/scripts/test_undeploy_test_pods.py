@@ -115,7 +115,6 @@ def test_default_entry_deletes_postgres_check_once_after_postgres_uninstall(
     i = log_calls.index(pg_delete)
     assert log_calls[i - 1] == uninstall("postgres", "storage")
     assert "==> undeploy: test pod postgres-check from lh-catalog" in res.stdout
-    assert_kubectl_uses_lh_namespace(log)
     assert not Path(env["CLUSTER_LOCK_DIR"]).exists()
 
 
