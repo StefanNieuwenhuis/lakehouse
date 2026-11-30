@@ -1,0 +1,18 @@
+---
+# Mirrors the upstream Lakekeeper helm-test Pod that charts/lakekeeper drops
+# (ADR-0003 amendment, #10): resources are set, only the image is unpinned.
+apiVersion: v1
+kind: Pod
+metadata:
+  name: "{{ .Release.Name }}-test-connection"
+  annotations:
+    helm.sh/hook: test
+spec:
+  restartPolicy: Never
+  containers:
+    - name: curl
+      image: "{{ .Values.unpinnedImage }}"
+      command: ["sh", "-c", "true"]
+      resources:
+        requests: {cpu: 10m, memory: 16Mi}
+        limits: {cpu: 50m, memory: 32Mi}

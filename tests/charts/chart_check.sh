@@ -15,8 +15,8 @@
 #             (see crd_kind_schema below, #8).
 #   policy    for every chart and each of its values*.yaml files:
 #             scripts/helm-repos.sh, helm dependency build, helm template, then
-#             kube-linter with $KUBE_LINTER_CONFIG (the requests/limits
-#             policy) on the output.
+#             kube-linter with $KUBE_LINTER_CONFIG (the requests/limits and
+#             image digest policies) on the output.
 #
 # A chart without values*.yaml files is rendered once with its defaults.
 # With no chart dirs the script passes and says so. Exits non-zero if any
@@ -127,7 +127,7 @@ check_one() {
     # Both passes always run, so the output reports every invalid document.
     return "$rc"
   else
-    echo "--> kube-linter requests/limits policy: $label"
+    echo "--> kube-linter requests/limits and image digest policy: $label"
     "$kube_linter" lint --config "$KUBE_LINTER_CONFIG" "$rendered" || return 1
   fi
 }

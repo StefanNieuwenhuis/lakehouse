@@ -1,9 +1,12 @@
 ---
 # kube-linter config for `make lint-charts` (#2, ADR-0003). Owner: test-engineer.
 #
-# Only the requests/limits policy runs: every container and init container of
-# every workload (Pod, Deployment, StatefulSet, DaemonSet, Job, CronJob, ...)
-# must set CPU and memory in both resources.requests and resources.limits.
+# Only these policies run, on every container and init container of every
+# workload (Pod, Deployment, StatefulSet, DaemonSet, Job, CronJob, ...),
+# including helm.sh/hook: test Pods:
+# - requests/limits: CPU and memory set in both resources.requests and
+#   resources.limits.
+# - image digest (#58): the image is pinned by sha256 digest (ADR-0003).
 #
 # kube-linter's built-in unset-cpu-requirements checks only CPU requests, and
 # unset-memory-requirements only memory limits. So these checks reuse the same
@@ -28,3 +31,17 @@ customChecks:
       requirementsType: any
       lowerBoundMB: 0
       upperBoundMB: 0
+  # Every container and init container image is pinned by sha256 digest
+  # (ADR-0003: "by tag and digest"; #58). kube-linter's latest-tag template
+  # flags an image that matches no allowList pattern when allowList is set, so
+  # a tag-only or :latest image fails. blockList stays empty: the allowList is
+  # the whole rule. Never add a per-image exception here; pin the image instead.
+  - name: image-pinned-by-digest
+    description: Every container and init container image is pinned by sha256 digest.
+    remediation: >-
+      Pin the image by tag and digest, for example
+      registry/name:1.2.3@sha256:<64 hex>, in the chart's values (ADR-0003).
+    template: latest-tag
+    params:
+      allowList: ['.*@sha256:[a-f0-9]{64}$']
+      blockList: []
