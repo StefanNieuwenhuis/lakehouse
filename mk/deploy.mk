@@ -5,7 +5,9 @@
 #   deploy     take the cluster lock, run `secrets`, install every release in
 #              DEPLOY_RELEASES in order (waiting for any DEPLOY_READY
 #              resource of a release before the next one), then run
-#              `bootstrap`.
+#              `bootstrap`. Before each release's dependency build, the HTTP
+#              chart repositories its Chart.yaml names are registered
+#              (scripts/helm-repos.sh).
 #   undeploy   take the cluster lock, then `helm uninstall -n lh-<ns>` every
 #              release in DEPLOY_RELEASES in reverse order.
 #   secrets    take the cluster lock, ensure the age key and .env.dev.sops,
@@ -43,6 +45,7 @@ SUBMAKE      := $(MAKE) --no-print-directory
 DEPLOY_RELEASES := cnpg-operator:ops
 DEPLOY_RELEASES += seaweedfs:storage
 DEPLOY_RELEASES += postgres:storage
+DEPLOY_RELEASES += lakekeeper:catalog
 
 # Readiness waits for custom resources that `helm --wait` doesn't judge (it
 # returns as soon as a CNPG Cluster exists). One <release>=<kind>/<name> per
@@ -118,6 +121,7 @@ deploy-locked:
 	for pair in $(DEPLOY_RELEASES); do \
 	  $(SPLIT_PAIR); \
 	  echo "==> deploy: $$rel -> lh-$$ns"; \
+	  if [ -f "charts/$$rel/Chart.yaml" ]; then HELM="$(HELM)" scripts/helm-repos.sh "charts/$$rel"; fi; \
 	  $(HELM) dependency build --skip-refresh "charts/$$rel"; \
 	  $(HELM) upgrade --install "$$rel" "charts/$$rel" -n "lh-$$ns" --wait --timeout 10m; \
 	  for w in $(DEPLOY_READY); do \
