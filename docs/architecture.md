@@ -161,6 +161,7 @@ The top-level `Makefile` only includes one file per area (ADR-0006):
 - `helm uninstall` is allowed only with `-n lh-[a-z]+`;
 - `minikube delete` is allowed only for profile `spike`;
 - the secret-leak rules from ADR-0005 apply;
+- data versus commands (issue 52, target state): the guard treats only a single-line quoted value of `-m` on `git commit`, and of `--title` or `--body` on `gh issue|pr create|comment|edit`, as message data. Heredocs are always inspected as commands, and long text goes through a file with `-F <file>` or `--body-file <file>`. Any parse the guard cannot match exactly to bash blocks (fail closed);
 - every rule has unit tests in `.claude/hooks/tests/`, run by `make test`.
 
 ## Ownership and review of process files
@@ -187,7 +188,7 @@ At most **three agents** work at the same time. A wave starts when the issues it
 |---|---|---|
 | 1a | 1 toolchain, lint and CI; 3 object-store spike; 4 process docs | No dependencies |
 | 1b | 13 hook rules (namespaces, `minikube delete`), starts first; 2 helm-template and kubeconform; 25 naming conventions (ADR-0007) | All need 1. 25 needs 22 |
-| 1c | 5 cluster (Calico, etcd encryption, namespaces, quotas); 15 secret-leak guards; 18 cluster lock and deploy skeleton (proposed split from 5) | 5 needs 1 and 13, and needs 3 finished with profile `spike` deleted. 15 needs 13. 18 needs 1 |
+| 1c | 5 cluster (Calico, etcd encryption, namespaces, quotas); 15 secret-leak guards; 18 cluster lock and deploy skeleton (proposed split from 5); 77 `wait-volumes.sh` on macOS bash 3.2; 52 quoted message arguments as data (hook) | 5 needs 1 and 13, and needs 3 finished with profile `spike` deleted. 15 needs 13. 18 needs 1. 77 merges before 52 (52's `make test` needs it) |
 | 1d | 19 board tooling; 26 naming checks, Markdown lint, issue forms; 23 guardrail wording after 13 | 26 needs 25. 23 needs 13 |
 | 2 | 6 secrets (SOPS); 8 CNPG operator; 16 gitleaks | 6 needs 5, 15 and 18 |
 | 3 | 7 SeaweedFS chart; 9 Postgres cluster; 20 board process docs | 20 needs 19 |
