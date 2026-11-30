@@ -282,6 +282,7 @@ class MessageDataTest(GuardTestCase):
     def test_quoted_message_arguments(self):
         for cmd in (
             'git commit -m "helm uninstall x -n default"',
+            'git commit -m "<<"',
             "git commit -m 'kubectl delete ns dev; sops --help'",
             'gh issue create --title "helm uninstall x" --body "minikube delete"',
             'gh pr create --title "kubectl get secrets" --body "helm uninstall x"',
@@ -334,6 +335,38 @@ class MessageDataTest(GuardTestCase):
 
     def test_missing_heredoc_terminator_blocks(self):
         self.assertBlocked("git commit -F - <<'EOF'\nhelm uninstall x")
+
+    def test_heredoc_quote_state_and_tab_stripping(self):
+        self.assertBlocked(
+            "git commit -F - <<'EOF'\n"
+            "safe message\nEOF\n"
+            'echo "\\n\'$(helm uninstall x)\\n"'
+        )
+        self.assertAllowed(
+            "git commit -F - <<-'EOF'\n"
+            "\thelm uninstall x\n"
+            "\tEOF"
+        )
+        self.assertAllowed(
+            "git commit -F - <<- 'EOF'\n"
+            "\thelm uninstall x\n"
+            "\tEOF"
+        )
+
+    def test_unquoted_heredoc_continuation_is_expanded(self):
+        self.assertBlocked(
+            "git commit -F - <<EOF\n"
+            "$\\\n"
+            "(helm uninstall x)\n"
+            "EOF"
+        )
+
+    def test_git_message_sink_requires_commit_subcommand(self):
+        self.assertBlocked(
+            "git -c alias.run='!sh -s' run commit -F - <<'EOF'\n"
+            "helm uninstall x\n"
+            "EOF"
+        )
 
 
 class ExistingRulesTest(GuardTestCase):
