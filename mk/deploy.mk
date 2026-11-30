@@ -135,14 +135,16 @@ SECRETS_ENV = SOPS_VERSION="$(SOPS_VERSION)" AGE_VERSION="$(AGE_VERSION)" \
 .PHONY: postgres-check postgres-check-locked
 .PHONY: no-rotate rotate-s3-only
 
-# First prerequisite of the targets here: fail before tools are installed,
-# the lock is taken or anything is applied.
+# Parse-time guard: ROTATE with any goal other than secrets fails before any
+# recipe runs, also under `make -j` and in `make secrets deploy ROTATE=s3`.
 ifneq ($(strip $(ROTATE)),)
 ifneq ($(filter-out secrets secrets-locked,$(MAKECMDGOALS)),)
 $(call NO_ROTATE,$(filter-out secrets secrets-locked,$(MAKECMDGOALS)))
 endif
 endif
 
+# Backstop for targets reached without that goal list (e.g. make -C, nested
+# make): ROTATE fails the target before anything is applied.
 no-rotate:
 	$(call NO_ROTATE,$(or $(filter-out no-rotate,$(MAKECMDGOALS)),<target>))
 	@:

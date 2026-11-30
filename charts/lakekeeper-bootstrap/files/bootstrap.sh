@@ -67,6 +67,11 @@ for var in AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY; do
   esac
 done
 val=""
+# curl splits `user = "<id>:<secret>"` at the first colon, so a colon in the
+# access key id would shift part of it into the secret.
+case "$AWS_ACCESS_KEY_ID" in
+  *:*) fail "AWS_ACCESS_KEY_ID contains a colon; fix the S3 key pair" ;;
+esac
 
 # curl config line `user = "<id>:<secret>"`, with `\` and `"` escaped in both
 # keys. jq reads the keys from its environment, so they are not in argv.
@@ -80,10 +85,15 @@ CREDENTIAL='{"type": "s3", "credential-type": "access-key",
   "aws-access-key-id": env.AWS_ACCESS_KEY_ID,
   "aws-secret-access-key": env.AWS_SECRET_ACCESS_KEY}'
 
+# Built once and checked, so a jq failure stops the Job here, not as an
+# HTTP error from a curl that ran without credentials. printf is a shell
+# builtin, so the config never reaches argv.
+CURL_CFG="$(curl_user)" || fail "jq could not build the curl credentials"
+
 # s3 <curl args...>: one SigV4-signed, path-style request to the S3 gateway.
 # Prints the HTTP status; the body goes to $OUT.
 s3() {
-  curl_user |
+  printf '%s\n' "$CURL_CFG" |
     curl -sS -K - --aws-sigv4 "aws:amz:$S3_REGION:s3" -o "$OUT" -w '%{http_code}' "$@"
 }
 
@@ -136,7 +146,9 @@ bootstrapped="$("$JQ" -r '.bootstrapped | if type == "boolean" then tostring els
 if [ "$bootstrapped" = true ]; then
   log "server bootstrap: already exists (server is bootstrapped)"
 else
-  code="$("$JQ" -n '{"accept-terms-of-use": true}' | lk POST /bootstrap --data-binary @-)"
+  body="$("$JQ" -n '{"accept-terms-of-use": true}')" ||
+    fail "jq could not build the bootstrap request body"
+  code="$(printf '%s' "$body" | lk POST /bootstrap --data-binary @-)"
   case "$code" in
     2??) log "server bootstrap: done (HTTP $code)" ;;
     *)
@@ -172,7 +184,9 @@ if [ -s "$WH" ]; then
   # Push the current key pair on every run, so a re-run after a manual key
   # rotation updates the credential Lakekeeper signs with (ADR-0005). The
   # response (the warehouse, without its credential) isn't printed on success.
-  code="$("$JQ" -n "{\"new-storage-credential\": $CREDENTIAL}" |
+  body="$("$JQ" -n "{\"new-storage-credential\": $CREDENTIAL}")" ||
+    fail "jq could not build the storage credential request body"
+  code="$(printf '%s' "$body" |
     lk POST "/warehouse/$id/storage-credential" --data-binary @-)"
   case "$code" in
     2??) log "storage credential: synced" ;;
@@ -182,7 +196,7 @@ if [ -s "$WH" ]; then
       ;;
   esac
 else
-  code="$(
+  body="$(
     "$JQ" -n \
       --arg name "$WAREHOUSE" --arg delete "$DELETE_PROFILE" --arg bucket "$BUCKET" \
       --arg prefix "$KEY_PREFIX" --arg endpoint "$S3_ENDPOINT" --arg region "$S3_REGION" \
@@ -192,9 +206,9 @@ else
           \"bucket\": \$bucket, \"key-prefix\": \$prefix, \"endpoint\": \$endpoint,
           \"region\": \$region, \"path-style-access\": true, \"sts-enabled\": false,
           \"remote-signing-enabled\": true, \"remote-signing-url-style\": \"path\"},
-        \"storage-credential\": $CREDENTIAL}" |
-      lk POST /warehouse --data-binary @-
-  )"
+        \"storage-credential\": $CREDENTIAL}"
+  )" || fail "jq could not build the warehouse request body"
+  code="$(printf '%s' "$body" | lk POST /warehouse --data-binary @-)"
   case "$code" in
     2??) log "warehouse $WAREHOUSE: created (HTTP $code)" ;;
     *)
