@@ -73,7 +73,7 @@ Namespaces and quotas are created by `make cluster-up` from manifests in `infra/
 Details are in ADR-0005.
 
 - **One source:** `.env.dev.sops`, a gitignored dotenv file encrypted with SOPS and age. The age key is in `~/.config/sops/age/`.
-- **Single decryption path:** `make secrets` decrypts in memory and applies each value **only to the namespaces that consume it**. It never echoes values. `make secrets-verify` prints only sha256 digests.
+- **Single decryption path:** `make secrets` decrypts in memory and applies each value **only to the namespaces that consume it**. It never echoes values. `make secrets-verify` prints only sha256 digests. It refuses any in-cluster value that differs from the encrypted file. The only exception is `make secrets ROTATE=s3`, which applies a manually rotated S3 key pair to the three S3 Secrets and still refuses every other difference (#66, ADR-0005 amendment "Manual S3 key rotation").
 
 | Secret | Namespaces |
 |---|---|
@@ -135,7 +135,7 @@ Calico adds about 0.25 CPU and 0.5 GiB in `kube-system`.
   - the CRDs-catalog pinned to a commit SHA;
   - GitHub Actions pinned to commit SHAs;
   - `sops` and `age` versions checked by `make secrets`;
-  - jq 1.8.2 pinned with SHA-256 digests in `mk/lint.mk` for the host (`check-jq`, also used by `make bootstrap`), and an official jq image pinned by tag and digest in the bootstrap Job (#66).
+  - jq 1.8.2 pinned with SHA-256 digests in `mk/lint.mk` for the host (`check-jq`; `make bootstrap` will depend on it, #66), and an official jq image pinned by tag and digest in the bootstrap Job (#66).
 - `make lint` runs yamllint, ruff, sqlfluff and a requests/limits policy check on the rendered charts.
 - `make helm-template` runs, for every chart and values file, `helm dependency build`, `helm lint` and `helm template`, then validates the output with `kubeconform -strict` (CRD schemas included).
 - `make test` runs pytest, including the hook tests and the lock tests. It passes when there are no tests. Fixture charts under `tests/` prove the chart checks.

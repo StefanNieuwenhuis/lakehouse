@@ -33,7 +33,7 @@ In the PR #14 review, the user asked for credentials to be encrypted, and not st
 - Credentials live in **`.env.dev.sops`** in the repo root. It is a dotenv file encrypted with **SOPS and age**, and it stays **gitignored** (`.env.dev*`). The age private key is in `~/.config/sops/age/keys.txt` (mode 0600), outside the repo. `make secrets` generates it if it is missing. The age recipient is derived from that key file, so no `.sops.yaml` with a personal key goes into git.
 - `make secrets` (owned by platform-engineer) is the **only path that decrypts**:
   1. if `.env.dev.sops` is missing, it generates random values in memory and writes them only in encrypted form;
-  2. if the file exists, it decrypts **in memory**, adds any missing keys, and never changes or rotates existing values;
+  2. if the file exists, it decrypts **in memory**, adds any missing keys, and never changes or rotates existing values. The only exception is the explicit opt-in `make secrets ROTATE=s3` for the S3 Secrets (#66, see the amendment "Manual S3 key rotation");
   3. it applies each value as a Kubernetes Secret **only in the namespaces that consume it** (table below), idempotently, by piping into `kubectl apply`. The apply step holds the cluster lock (ADR-0006).
 - `make secrets` never writes plaintext to disk. It never echoes values: no `set -x`, recipes are silenced, and error messages name keys, not values.
 - `make secrets-verify` prints, per Secret key, only a sha256 digest of the in-cluster value next to the digest of the decrypted file value, and whether they match. This proves idempotency without anyone reading a Secret.
@@ -46,7 +46,7 @@ There is one source (`.env.dev.sops`), and each value is applied only where it i
 
 | Secret | Namespaces | Consumers | Why |
 |---|---|---|---|
-| S3 access key and secret key | `lh-storage`, `lh-catalog` | SeaweedFS S3 identity config (verifies signatures); the bootstrap Job (creates the bucket and stores the key pair as the warehouse storage credential, encrypted in Postgres) | SeaweedFS must know the key pair to verify SigV4 signatures. Lakekeeper must hold it to sign |
+| S3 access key and secret key | `lh-storage`, `lh-catalog` | SeaweedFS S3 identity config (verifies signatures); the bootstrap Job (creates the bucket, stores the key pair as the warehouse storage credential, encrypted in Postgres, and pushes it again on every run (#66, see the amendment "Manual S3 key rotation")) | SeaweedFS must know the key pair to verify SigV4 signatures. Lakekeeper must hold it to sign |
 | Postgres `lakekeeper` role password | `lh-storage`, `lh-catalog` | CNPG managed role (`passwordSecret`); Lakekeeper DB connection and migration Job | Server and client of the same connection |
 | Lakekeeper Postgres encryption key | `lh-catalog` only | Lakekeeper | Only Lakekeeper encrypts and decrypts its stored credentials |
 | (none) | `lh-ops` | CNPG operator, smoke Job | The operator needs no application credentials (superuser access disabled, ADR-0004). The smoke Job uses remote signing |
@@ -170,11 +170,23 @@ Context: the PR #65 review (#11) found that the bootstrap Job stores the S3 key 
 
 ### Rotation decision
 
-- **The S3 key pair can be rotated by hand. Nothing rotates it automatically.** The steps are:
+- **The S3 key pair can be rotated by hand. Nothing rotates it automatically.** The user runs every step, in this order:
   1. the user changes the S3 key pair in `.env.dev.sops`; agents never do this;
-  2. `make secrets` applies the new pair to `lh-storage` and `lh-catalog`;
-  3. SeaweedFS is restarted, so it loads the new pair;
-  4. `make bootstrap` (or `make deploy`) pushes the new pair to the warehouse.
+  2. `make secrets ROTATE=s3` applies the new pair to the three S3 Secrets in `lh-storage` and `lh-catalog` (see below);
+  3. the user restarts the SeaweedFS S3 gateway, so it loads the new pair, and waits until the rollout is done:
+
+     ```sh
+     kubectl --context dev -n lh-storage rollout restart deployment/seaweedfs-s3
+     kubectl --context dev -n lh-storage rollout status deployment/seaweedfs-s3 --timeout=180s
+     ```
+
+     Only the S3 gateway Deployment mounts Secret `seaweedfs-s3-config` (`charts/seaweedfs/values.yaml`: `s3.existingConfigSecret`, and `filer.s3.enabled: false`). The master, volume and filer StatefulSets don't read the S3 identities, so they are not restarted. This step isn't a make target: rotation stays a manual sequence;
+  4. `make bootstrap` (or `make deploy`) pushes the new pair to the warehouse. Run it right after step 3 (see "Rotation consequences").
+- **`make secrets ROTATE=s3` is an explicit opt-in, limited to the S3 Secrets (#66).** Decided by the user on 2026-11-30, after the PR #68 review.
+  - With `ROTATE=s3`, only these Secrets may differ from `.env.dev.sops`: `lh-storage/s3-credentials`, `lh-storage/seaweedfs-s3-config` and `lh-catalog/s3-credentials`. They are applied, and `make secrets` logs `rotated` for each one. It never prints values or digests of the old or new pair.
+  - Any other Secret that differs (`pg-lakekeeper` in either namespace, `lakekeeper-encryption-key`) still fails `make secrets` with the current refuse-and-recreate message, even with `ROTATE=s3`. The message names that Secret, and nothing is applied.
+  - Without `ROTATE`, the guard in `make secrets` is unchanged for every Secret, the S3 Secrets included: a differing in-cluster value fails with the refuse-and-recreate message, and nothing is applied.
+  - `scripts/secrets.sh` and `mk/deploy.mk` carry the change (platform-engineer, #66). `ROTATE` accepts only `s3`; any other value fails.
 - **The bootstrap Job pushes the storage credential on every run (#66).** When warehouse `lakehouse` already exists, the Job sends the current key pair to Lakekeeper's storage-credential update endpoint and logs `storage credential: synced`.
   - The Job keeps no state. It stores no digest or other value derived from the keys, so it can't say whether the credential changed. Lakekeeper never returns a stored credential, so it can't compare either.
   - The push is idempotent. A second `make bootstrap` passes and syncs the same pair again.
@@ -183,12 +195,14 @@ Context: the PR #65 review (#11) found that the bootstrap Job stores the S3 key 
 
 ### What rotation leaves unchanged
 
-- `make secrets` still never changes or rotates existing values on its own.
+- `make secrets` still never changes or rotates existing values on its own. Without `ROTATE=s3` it refuses every differing value, as before, and with it, it accepts changes only in the three S3 Secrets.
 - Rotating the Postgres `lakekeeper` password or the Lakekeeper encryption key stays out of scope. Losing `.env.dev.sops` or the age key is still destructive, and the recovery is still a fresh cluster.
 
 ### Rotation consequences
 
 - A key rotation needs no cluster rebuild and no manual Lakekeeper call.
+- **403 window.** From the SeaweedFS restart (step 3) until `make bootstrap` (step 4) has synced the credential, SeaweedFS accepts only the new pair, while Lakekeeper still signs with the old one. Every client request through remote signing gets 403 in that window, so step 4 follows step 3 at once. The order matters: `make bootstrap` before the restart fails, because the Job already uses the new pair against a SeaweedFS that still knows only the old one.
+- A forgotten `ROTATE=s3` is safe: `make secrets` refuses and applies nothing, and the cluster keeps the old pair.
 - Every bootstrap run makes one more management API call, and Lakekeeper checks the storage again.
 - Logs can't show whether a run changed the credential, only that it was synced.
 
@@ -196,4 +210,6 @@ Context: the PR #65 review (#11) found that the bootstrap Job stores the S3 key 
 
 - **Store a sha256 digest of the key pair in a ConfigMap in `lh-catalog`, and push only when it changes.** Rejected: it needs a ServiceAccount and a Role for the Job, and care that `helm upgrade` doesn't reset the stored value, only to tell "updated" apart from "unchanged".
 - **Probe the stored credential with a request signed by Lakekeeper.** Rejected: Lakekeeper signs only requests for table locations, so the probe would be fragile.
+- **An unscoped override flag for `make secrets`** (apply every differing Secret). Rejected: a changed Postgres password or Lakekeeper encryption key locks Lakekeeper out of its database or its stored credentials, so one flag would turn a lost `.env.dev.sops` into silent damage instead of a refusal.
+- **A separate `make rotate-s3` target** that runs all rotation steps. Rejected: it automates a rare, user-driven sequence, and it would need cluster writes (the SeaweedFS restart) inside a make target. The scoped opt-in on `make secrets` is enough, and rotation stays a manual sequence, so no rotation make target exists (#66, out of scope).
 - **Leave rotation out of scope.** Rejected: a stale warehouse credential makes every client request fail with 403 until someone repairs it by hand or rebuilds the cluster.
