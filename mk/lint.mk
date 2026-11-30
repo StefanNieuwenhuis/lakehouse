@@ -1,7 +1,7 @@
 # mk/lint.mk - owner: test-engineer (ADR-0006).
 # Targets: lint, test, test-fixtures, check-conventions (check-title,
-# check-branch), node-deps, check-lychee, check-jq, secrets-scan
-# (check-gitleaks, install-gitleaks).
+# check-branch), node-deps, check-lychee, check-jq, check-sops, check-age,
+# secrets-scan (check-gitleaks, install-gitleaks).
 #
 # Every Python tool runs through `uv run --locked`, with the exact versions
 # pinned in pyproject.toml and uv.lock (ADR-0003), so CI and local runs match.
@@ -13,7 +13,7 @@ UV_RUN := $(UV) run --locked
 
 .PHONY: lint test check-uv lint-yaml lint-python lint-sql lint-shell test-python \
         lint-markdown lint-links lint-links-external check-lychee \
-        check-jq check-conventions node-deps lint-workflows \
+        check-jq check-sops check-age check-conventions node-deps lint-workflows \
         check-title check-branch check-link-file test-fixtures lint-lockfile check-lockfile \
         secrets-scan check-gitleaks install-gitleaks
 
@@ -121,6 +121,38 @@ check-lychee:
 # they use this jq, never the runner image's.
 check-jq:
 	@p="$$($(ENSURE_TOOL) jq)" && echo "==> jq $(JQ_VERSION): $$p"
+
+# --- Pinned binaries: sops, age, age-keygen (ADR-0005, #50) -----------------
+# The versions live only in infra/minikube/versions.mk (SOPS_VERSION,
+# AGE_VERSION; included through mk/cluster.mk); only the digests are pinned
+# here. ensure_tool.sh resolves them like lychee and jq above. sops ships a
+# bare binary per platform; age ships one tarball holding age and age-keygen,
+# so check-age installs both from a single verified download.
+# Sources, each digest checked against a fresh download, verified 2026-11-30:
+#   sops: https://github.com/getsops/sops/releases/download/v3.13.3/sops-v3.13.3.checksums.txt
+#   age:  https://github.com/FiloSottile/age/releases/tag/v1.3.2 (asset digests)
+# Update them together with the versions in infra/minikube/versions.mk.
+SOPS_SHA256_darwin_arm64 := b97c0d434aab577dc40310e8d22ff9e45eef4c80638ab978daae9b4681c59286
+SOPS_SHA256_darwin_amd64 := 42162d5cef10b74fcf80a045a70e658d7ce6e63d6ea1be6f347e44015714468d
+SOPS_SHA256_linux_amd64  := e5bec3346a873ae91d871550f3e698c1aad962aff462a080e40f25fde17fef6b
+SOPS_SHA256_linux_arm64  := 53b0abacd38ef1b12a66d6c100956691b9cefce018d91f81e73ddf7438b94d77
+AGE_SHA256_darwin_arm64  := e2020b073c44f692685a24d6abc378817eb81ffaaf49fd0531ef8565f767f2f5
+AGE_SHA256_darwin_amd64  := 1d1e4bc66e1427edad7739ae7616157de0e79db8b6d2a1497d7d9925fb06a539
+AGE_SHA256_linux_amd64   := cbe24006683f8eb669266162894b9a522a1af52f2665fbc63a4bb032ed26ac10
+AGE_SHA256_linux_arm64   := 6b8dc4333c53a5a57c9e5834e3a48f92605d7154014cd07269ff3327db5d37f4
+
+export SOPS_VERSION AGE_VERSION
+export SOPS_SHA256_darwin_arm64 SOPS_SHA256_darwin_amd64 SOPS_SHA256_linux_amd64 SOPS_SHA256_linux_arm64
+export AGE_SHA256_darwin_arm64 AGE_SHA256_darwin_amd64 AGE_SHA256_linux_amd64 AGE_SHA256_linux_arm64
+
+check-sops:
+	@p="$$($(ENSURE_TOOL) sops)" && echo "==> sops $(SOPS_VERSION): $$p"
+
+# age first: it fetches the tarball and installs age-keygen with it, so the
+# age-keygen check then finds it in $(TOOLS_DIR) without a second download.
+check-age:
+	@p="$$($(ENSURE_TOOL) age)" && echo "==> age $(AGE_VERSION): $$p"
+	@p="$$($(ENSURE_TOOL) age-keygen)" && echo "==> age-keygen $(AGE_VERSION): $$p"
 
 # --- Secret scanning: gitleaks (ADR-0005, #16) -------------------------------
 # make secrets-scan runs the pinned gitleaks with the repo's .gitleaks.toml
