@@ -9,7 +9,8 @@
 #              chart repositories its Chart.yaml names are registered
 #              (scripts/helm-repos.sh).
 #   undeploy   take the cluster lock, then `helm uninstall -n lh-<ns>` every
-#              release in DEPLOY_RELEASES in reverse order.
+#              release in DEPLOY_RELEASES in reverse order, deleting the
+#              release's UNDEPLOY_TEST_PODS right after it.
 #   secrets    take the cluster lock, ensure the age key and .env.dev.sops,
 #              and apply each value only to the namespaces that consume it
 #              (scripts/secrets.sh, ADR-0005).
@@ -27,6 +28,8 @@
 #              postgres-rw.lh-storage.svc.cluster.local with the lh-catalog
 #              copy of the lakekeeper password (secretKeyRef, never printed),
 #              runs `select 1` and prints the encoding of database lakekeeper.
+#              Prints the Pod log even when the test fails, then exits with
+#              the test's status.
 #
 # Cluster lock: every target here runs through `scripts/cluster-lock.sh with`,
 # a host-wide lock shared by all worktrees. Nested targets (`deploy` running
@@ -52,6 +55,13 @@ DEPLOY_RELEASES += lakekeeper:catalog
 # line; deploy waits for condition Ready on it in lh-<ns> right after that
 # release is installed, before the next release.
 DEPLOY_READY := postgres=cluster/postgres
+
+# helm test Pods outside their release namespace (#47). `helm uninstall`
+# leaves hook resources behind, and `helm test --logs` reads only the release
+# namespace, so hook-delete-policy hook-succeeded would delete the Pod before
+# its log can be read. undeploy deletes each Pod by name, in lh-<ns> only,
+# right after its release. One <release>=<ns>/<pod> per line.
+UNDEPLOY_TEST_PODS := postgres=catalog/postgres-check
 
 HELM ?= helm
 KUBECTL ?= kubectl
@@ -142,6 +152,14 @@ undeploy-locked:
 	  $(SPLIT_PAIR); \
 	  echo "==> undeploy: $$rel from lh-$$ns"; \
 	  $(HELM) uninstall "$$rel" -n "lh-$$ns" --ignore-not-found --wait; \
+	  for t in $(UNDEPLOY_TEST_PODS); do \
+	    if [ "$${t%%=*}" = "$$rel" ]; then \
+	      tns="$${t#*=}"; tns="$${tns%%/*}"; pod="$${t#*/}"; \
+	      case "$$tns" in ''|*[![:lower:]]*) echo "ERROR: bad UNDEPLOY_TEST_PODS entry '$$t' (want <release>=<ns>/<pod>, ns in [a-z]+)" >&2; exit 1 ;; esac; \
+	      echo "==> undeploy: test pod $$pod from lh-$$tns"; \
+	      $(KUBECTL) -n "lh-$$tns" delete pod "$$pod" --ignore-not-found --wait; \
+	    fi; \
+	  done; \
 	done
 
 secrets-locked:
@@ -168,7 +186,11 @@ storage-check-locked:
 postgres-check-locked:
 	$(REQUIRE_LOCK)
 	@# helm test --logs only looks in the release namespace, so the log of the
-	@# lh-catalog Pod is read with kubectl. The Completed Pod stays until the
-	@# next run (hook-delete-policy before-hook-creation); it holds no quota.
-	$(HELM) test postgres -n lh-storage --timeout 3m
-	$(KUBECTL) -n lh-catalog logs pod/postgres-check
+	@# lh-catalog Pod is read with kubectl, also when the test fails. The Pod
+	@# stays until the next run (hook-delete-policy before-hook-creation) or
+	@# `make undeploy` (UNDEPLOY_TEST_PODS, #47); it holds no quota.
+	@echo "==> postgres-check: helm test postgres -n lh-storage"
+	@rc=0; \
+	$(HELM) test postgres -n lh-storage --timeout 3m || rc=$$?; \
+	$(KUBECTL) -n lh-catalog logs pod/postgres-check || { [ "$$rc" -ne 0 ] || rc=1; }; \
+	exit $$rc
