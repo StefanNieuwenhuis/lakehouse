@@ -147,11 +147,18 @@ def test_entry_matches_the_release_name_exactly_not_a_prefix(undeploy_env):
     res = make_undeploy(
         env,
         "BOOTSTRAP_RELEASE=",
-        "DEPLOY_RELEASES=bb:ops b2:storage",
+        "DEPLOY_RELEASES=bb:ops b:catalog b2:storage",
         "UNDEPLOY_TEST_PODS=b=catalog/bee",
     )
     assert res.returncode == 0, res.stderr
-    assert kubectl_calls(log) == []
+    # Only release b's pod goes, right after b; bb and b2 share the prefix
+    # but get no delete.
+    assert calls(log) == [
+        uninstall("b2", "storage"),
+        uninstall("b", "catalog"),
+        delete_pod("catalog", "bee"),
+        uninstall("bb", "ops"),
+    ]
 
 
 def test_two_entries_for_one_release_run_in_list_order_after_its_uninstall(
@@ -210,6 +217,20 @@ def test_malformed_entry_fails_undeploy_before_any_helm_or_kubectl_call(
     assert res.returncode != 0
     assert "bad UNDEPLOY_TEST_PODS entry" in res.stderr
     assert calls(log) == []
+
+
+def test_unknown_release_fails_undeploy_before_any_helm_or_kubectl_call(
+    undeploy_env,
+):
+    env, log = undeploy_env
+    # Well-formed entry, but release z is in neither BOOTSTRAP_RELEASE nor
+    # DEPLOY_RELEASES, so its pod would never be deleted (#74).
+    res = make_undeploy_list(env, "a=ops/ay z=catalog/zed")
+    assert res.returncode != 0
+    assert "bad UNDEPLOY_TEST_PODS entry" in res.stderr
+    assert "unknown release" in res.stderr
+    assert calls(log) == []
+    assert not Path(env["CLUSTER_LOCK_DIR"]).exists()
 
 
 @pytest.mark.parametrize(

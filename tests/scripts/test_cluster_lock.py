@@ -383,7 +383,14 @@ def test_deploy_takes_the_lock_and_nested_targets_reuse_it(make_env):
 
 def test_undeploy_uninstalls_in_reverse_order_with_lh_namespace(make_env):
     env, calls = make_env
-    res = make(env, "undeploy", "DEPLOY_RELEASES=a:ops b:storage c:catalog")
+    # Empty UNDEPLOY_TEST_PODS: its default entries name releases that are
+    # not in this custom list, which undeploy rejects (#74).
+    res = make(
+        env,
+        "undeploy",
+        "DEPLOY_RELEASES=a:ops b:storage c:catalog",
+        "UNDEPLOY_TEST_PODS=",
+    )
     assert res.returncode == 0, res.stderr
     assert "acquired for 'undeploy'" in res.stderr
     # The default BOOTSTRAP_RELEASE goes first: its Job depends on all the
@@ -405,7 +412,13 @@ def test_empty_release_list_is_a_noop(make_env):
     for target in ("deploy", "undeploy"):
         # Pass the empty lists explicitly: the defaults are no longer empty
         # (#8, #11).
-        res = make(env, target, "DEPLOY_RELEASES=", "BOOTSTRAP_RELEASE=")
+        res = make(
+            env,
+            target,
+            "DEPLOY_RELEASES=",
+            "BOOTSTRAP_RELEASE=",
+            "UNDEPLOY_TEST_PODS=",
+        )
         assert res.returncode == 0, res.stderr
         assert f"{target}: no releases in DEPLOY_RELEASES yet" in res.stdout
     assert not calls.exists()
