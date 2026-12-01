@@ -276,6 +276,42 @@ class FailClosedTest(GuardTestCase):
         self.assertAllowed("echo 'oops; ls")
 
 
+class EmptyQuotedWordTest(GuardTestCase):
+    """Issue #112: an empty quoted word is a word, not a command separator."""
+
+    def test_ac1_rm_rf_empty_word_root_blocked(self):
+        # Found while fixing #88: '' was read as a separator, so `rm -rf '' /`
+        # was checked as `rm -rf` and `/`, and allowed.
+        self.assertBlocked("rm -rf '' /")
+        self.assertBlocked('rm -rf "" /')
+        self.assertBlockedEverywhere("rm -rf '' /")
+
+    def test_ac2_kubectl_delete_ns_empty_word_blocked(self):
+        self.assertBlocked("kubectl delete ns '' lh-storage")
+        self.assertBlocked('kubectl delete ns "" lh-storage')
+
+    def test_ac2_helm_uninstall_empty_word_without_lh_namespace_blocked(self):
+        self.assertBlocked("helm uninstall '' x")
+        self.assertBlocked('helm uninstall "" x')
+        self.assertBlocked("helm uninstall '' x -n default")
+
+    def test_ac2_helm_uninstall_empty_word_keeps_namespace_in_command(self):
+        # The -n after '' belongs to the same uninstall; before #112 the
+        # split left a bare `helm uninstall` and blocked it.
+        self.assertAllowed("helm uninstall '' x -n lh-storage")
+
+    def test_ac3_real_separator_after_empty_word_still_splits(self):
+        self.assertBlocked("echo '' && kubectl delete ns x")
+        self.assertBlocked('echo "" && kubectl delete ns x')
+        self.assertBlocked("echo ''; kubectl delete ns x")
+        self.assertBlocked("echo '' | rm -rf /")
+
+    def test_ac3_git_commit_with_empty_message_allowed(self):
+        self.assertAllowed("git commit -m ''")
+        self.assertAllowed('git commit -m ""')
+        self.assertAllowed("git commit --allow-empty-message -m '' && git log -1")
+
+
 class ExistingRulesTest(GuardTestCase):
     """Regression: the rules that predate issue #13 still hold."""
 
