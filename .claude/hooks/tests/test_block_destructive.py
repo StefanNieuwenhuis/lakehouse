@@ -279,6 +279,12 @@ class FailClosedTest(GuardTestCase):
 class ExistingRulesTest(GuardTestCase):
     """Regression: the rules that predate issue #13 still hold."""
 
+    def test_empty_quoted_word_is_not_a_separator(self):
+        # Found while fixing #88: '' was read as a separator, so `rm -rf '' /`
+        # was checked as `rm -rf` and `/`, and allowed.
+        self.assertBlocked("rm -rf '' /")
+        self.assertBlocked('rm -rf "" /')
+
     def test_kubectl_delete_namespace_blocked(self):
         self.assertBlocked("kubectl delete ns lh-storage")
         self.assertBlocked("kubectl delete namespace/lh-ops")

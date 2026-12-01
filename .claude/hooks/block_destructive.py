@@ -287,7 +287,8 @@ def split_commands(command):
     """Split a shell line into simple commands, given as token lists."""
     cmds, cur = [], []
     for tok in tokenize(command):
-        if set(tok) <= set(SEPARATORS):
+        # An empty quoted word ('') is a word, not a separator.
+        if tok and set(tok) <= set(SEPARATORS):
             if cur:
                 cmds.append(cur)
             cur = []
