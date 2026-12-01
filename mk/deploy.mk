@@ -133,6 +133,13 @@ esac; \
 case "$$ns" in *[![:lower:]]*) echo "ERROR: bad namespace '$$ns' in '$$pair' (want [a-z]+)" >&2; exit 1 ;; esac
 endef
 
+# Shell snippet: split an UNDEPLOY_TEST_PODS entry $$t (<release>=<ns>/<pod>)
+# into $$trel, $$tns and $$pod. undeploy validates and deletes with this one
+# parse, so the two can never disagree on which Pod an entry names.
+define SPLIT_TEST_POD
+trel="$${t%%=*}"; tns="$${t#*=}"; pod="$${tns#*/}"; tns="$${tns%%/*}"
+endef
+
 # ROTATE guards. $(error) stops make before the target's recipe runs, and
 # make itself prints the value, so no shell quoting is involved.
 ROTATE_STEPS := For the rotation steps see docs/adr/0005-secrets-catalog-auth-and-storage-credentials.md, amendment "Manual S3 key rotation"
@@ -231,20 +238,22 @@ undeploy-locked: no-rotate
 	if [ -z "$(strip $(DEPLOY_RELEASES))" ]; then echo "==> undeploy: no releases in DEPLOY_RELEASES yet"; fi; \
 	for pair in $(BOOTSTRAP_RELEASE) $(DEPLOY_RELEASES); do $(SPLIT_PAIR); done; \
 	for t in $(UNDEPLOY_TEST_PODS); do \
-	  trel="$${t%%=*}"; tns="$${t#*=}"; pod="$${tns#*/}"; tns="$${tns%%/*}"; \
+	  $(SPLIT_TEST_POD); \
 	  case "$$t" in *=*/*) ok=1 ;; *) ok=0 ;; esac; \
 	  case "$$trel" in '') ok=0 ;; esac; \
 	  case "$$tns" in ''|*[![:lower:]]*) ok=0 ;; esac; \
 	  case "$$pod" in ''|*/*) ok=0 ;; esac; \
 	  if [ "$$ok" -ne 1 ]; then echo "ERROR: bad UNDEPLOY_TEST_PODS entry '$$t' (want <release>=<ns>/<pod>: release non-empty, ns in [a-z]+, pod non-empty without '/')" >&2; exit 1; fi; \
+	  known=0; for pair in $(BOOTSTRAP_RELEASE) $(DEPLOY_RELEASES); do if [ "$${pair%%:*}" = "$$trel" ]; then known=1; fi; done; \
+	  if [ "$$known" -ne 1 ]; then echo "ERROR: bad UNDEPLOY_TEST_PODS entry '$$t' (unknown release '$$trel': not in BOOTSTRAP_RELEASE or DEPLOY_RELEASES)" >&2; exit 1; fi; \
 	done; \
 	for pair in $(BOOTSTRAP_RELEASE) $(strip $(call reverse,$(DEPLOY_RELEASES))); do \
 	  $(SPLIT_PAIR); \
 	  echo "==> undeploy: $$rel from lh-$$ns"; \
 	  $(HELM) uninstall "$$rel" -n "lh-$$ns" --ignore-not-found --wait; \
 	  for t in $(UNDEPLOY_TEST_PODS); do \
-	    if [ "$${t%%=*}" = "$$rel" ]; then \
-	      tns="$${t#*=}"; tns="$${tns%%/*}"; pod="$${t#*/}"; \
+	    $(SPLIT_TEST_POD); \
+	    if [ "$$trel" = "$$rel" ]; then \
 	      echo "==> undeploy: test pod $$pod from lh-$$tns"; \
 	      $(KUBECTL) -n "lh-$$tns" delete pod "$$pod" --ignore-not-found --wait; \
 	    fi; \
