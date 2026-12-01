@@ -132,6 +132,13 @@ KEYWORD = "<keyword>"  # pseudo-operator: a reserved word started a command
 OPERATORS = re.compile(r"&&|\|\||;;&|;;|;&|\|&|[;&|\n()]")
 PIPES = {"|", "|&"}
 CD_FLAGS = re.compile(r"-[LPeqs@]+")
+# Wrappers that run the command in a child process: a cd, eval or source behind
+# them cannot move this shell. Only `command`, `time` and `builtin` (and leading
+# assignments) keep a builtin in this shell.
+CHILD_WRAPPERS = {"env", "sudo", "nohup", "exec"}
+# Commands that can make a later cd not the builtin (a function, alias or a
+# disabled builtin); after one, every cd in the line is unresolvable.
+SHELL_REDEFINERS = {"alias", "unalias", "enable", "shopt"}
 
 # Secret-leak rules (issue #15).
 SECRET_KINDS = {"secret", "secrets"}
@@ -246,7 +253,7 @@ def substitution_end(command, start):
     block("an executable substitution cannot be inspected.")
 
 
-def check_substitutions(command, ctx, depth, dirs=None):
+def check_substitutions(command, ctx, depth, dirs=None, track=True):
     """Inspect executable substitutions without interpreting single-quoted text."""
     quote, i = None, 0
     while i < len(command):
@@ -261,11 +268,11 @@ def check_substitutions(command, ctx, depth, dirs=None):
         elif quote != "'":
             if command.startswith("$(", i):
                 end = substitution_end(command, i + 2)
-                check_line(command[i + 2 : end], ctx, depth + 1, dirs)
+                check_line(command[i + 2 : end], ctx, depth + 1, dirs, track)
                 i = end
             elif ch == "`":
                 end = backtick_end(command, i + 1)
-                check_line(command[i + 1 : end], ctx, depth + 1, dirs)
+                check_line(command[i + 1 : end], ctx, depth + 1, dirs, track)
                 i = end
         i += 1
 
@@ -281,13 +288,26 @@ def env_chdir(flag, nxt):
     return None
 
 
+class Cmd(list):
+    """A simple command's words; `in_shell` is False when a wrapper runs it in a
+    child process (env, sudo, nohup, exec, or a wrapper called by path)."""
+
+    in_shell = True
+
+
+def in_this_shell(c):
+    """True when c[0] runs as a builtin of this shell, so a cd in it lasts."""
+    return getattr(c, "in_shell", True) and "/" not in c[0]
+
+
 def unwrap_command(command):
     """Skip assignments and supported wrapper options before finding the executable.
 
     `env -C <dir> git ...` runs git in <dir>, so it is returned as
-    `git -C <dir> ...` (issue #88).
+    `git -C <dir> ...` (issue #88). The result is a Cmd, whose `in_shell` records
+    whether a wrapper moved the command into a child process.
     """
-    c, chdirs = command, []
+    c, chdirs, child = command, [], False
     while c:
         if ENV_ASSIGNMENT.match(c[0]):
             c = c[1:]
@@ -295,6 +315,7 @@ def unwrap_command(command):
         wrapper = os.path.basename(c[0])
         if wrapper not in WRAPPERS:
             break
+        child = child or wrapper in CHILD_WRAPPERS or "/" in c[0]
         switches, values = WRAPPER_FLAGS[wrapper]
         i = 1
         while i < len(c) and c[i].startswith("-") and c[i] != "-":
@@ -322,6 +343,8 @@ def unwrap_command(command):
         c = c[i:]
     if chdirs and c and os.path.basename(c[0]) == "git":
         c = c[:1] + [w for d in chdirs for w in ("-C", d)] + c[1:]
+    c = Cmd(c)
+    c.in_shell = not child
     return c
 
 
@@ -492,7 +515,8 @@ def check_kubectl_secrets(args, ctx, depth):
     if verb == "exec":
         check_exec_env(args, tail)
         if tail:
-            check_line(shlex.join(tail), ctx, depth + 1)
+            # Runs in the pod: a cd there does not move a push on this host.
+            check_line(shlex.join(tail), ctx, depth + 1, track=False)
 
 
 def check_exec_env(args, tail):
@@ -587,7 +611,9 @@ def check_message_args(prog, args, ctx, depth, dirs=None):
         return
     for arg in inspected:
         for text in command_texts(arg):
-            check_line(text, ctx, depth + 1, dirs)
+            # Data, not run: checked where git runs and in the session cwd.
+            start = {ctx.cwd} | set(dirs or ())
+            check_line(text, ctx, depth + 1, start, track=False)
 
 
 def expand_home(path):
@@ -1001,8 +1027,12 @@ class Flow:
         self.op = None
 
 
-def check_line(command, ctx, depth=0, dirs=None):
-    """Check a command line; return the (success, failure) directory sets after it."""
+def check_line(command, ctx, depth=0, dirs=None, track=True):
+    """Check a command line; return the (success, failure) directory sets after it.
+
+    With track=False (message text, which is data), no command in the line moves
+    the directory, so a bare push in it is checked where the line started.
+    """
     if depth > MAX_DEPTH:
         block("the command nests shells too deeply to check.")
     if dirs is None:
@@ -1012,19 +1042,24 @@ def check_line(command, ctx, depth=0, dirs=None):
     # A substitution runs somewhere in the line: after a cd, it may run elsewhere.
     movers = DIR_CHANGERS | SOURCERS | {"eval", "builtin"}
     if any(os.path.basename(c[0]) in movers for c in commands):
-        check_substitutions(command, ctx, depth, set(dirs) | {UNKNOWN})
+        check_substitutions(command, ctx, depth, set(dirs) | {UNKNOWN}, track)
     else:
-        check_substitutions(command, ctx, depth, dirs)
+        check_substitutions(command, ctx, depth, dirs, track)
     flow, stack, compound = Flow(dirs), [], False
     for n, item in enumerate(items):
         if isinstance(item, list):
             after = next((i for i in items[n + 1 :] if isinstance(i, str)), None)
             piped = flow.op in PIPES or after in PIPES or after == "&"
             d = flow.start()
-            flow.finish(*check_simple(item, ctx, depth, d, piped, compound))
+            effect = check_simple(item, ctx, depth, d, piped, compound, track)
+            flow.finish(*effect)
+            if os.path.basename(item[0]) in SHELL_REDEFINERS:
+                compound = True
         elif item == KEYWORD:
             compound = True
         elif item == "(":
+            if n + 1 < len(items) and items[n + 1] == ")":
+                compound = True  # `name ()`: a function, maybe named cd
             d = flow.start()
             stack.append((flow, d))
             flow = Flow(d)
@@ -1052,16 +1087,19 @@ def dir_effect(prog, args, d, piped, compound):
         return both, both
     if piped:  # a pipeline or background job may run it in a subshell
         return d | targets, d | targets
-    # A cd into an existing directory the guard may enter is taken to succeed, so
-    # `cd <dir>; git push` checks only <dir>. Otherwise it may fail and stay in d.
-    if all(t is not UNKNOWN and os.access(t, os.X_OK) for t in targets):
-        return targets, frozenset()
+    # Any cd may fail (permissions, a race), and then the shell stays in d: only
+    # `&&` after the cd gets the targets alone.
     return targets, d
 
 
-def check_simple(c, ctx, depth, dirs=None, piped=False, compound=False):
+def check_simple(c, ctx, depth, dirs=None, piped=False, compound=False, track=True):
     """Check one simple command run in `dirs`; return its (success, failure) dirs."""
     d = frozenset({ctx.cwd} if dirs is None else dirs)
+    # A cd, eval or source moves this shell only when it is the builtin: a bare
+    # name, not behind a child-process wrapper (env cd, sudo cd, /usr/bin/cd).
+    in_shell = track and in_this_shell(c)
+    if c[0] == "builtin" and len(c) > 1:
+        in_shell, c = in_shell and "/" not in c[1], c[1:]
     prog = os.path.basename(c[0])
     args = c[1:]
     # A nested script (sh -c, eval) is checked as a command line of its own below,
@@ -1095,17 +1133,15 @@ def check_simple(c, ctx, depth, dirs=None, piped=False, compound=False):
         check_age(args)
     effect = d, d
     if script is not None:
-        inner = check_line(script, ctx, depth + 1, d)
-        if prog == "eval":  # eval runs in this shell, so its cd lasts
+        inner = check_line(script, ctx, depth + 1, d, track)
+        if prog == "eval" and in_shell:  # eval runs in this shell; its cd lasts
             effect = inner
             if piped or compound:
                 both = inner[0] | inner[1] | d
                 if compound:
                     both = both | {UNKNOWN}
                 effect = both, both
-    if prog == "builtin" and args:
-        prog, args = args[0], args[1:]
-    if prog in DIR_CHANGERS | SOURCERS:
+    if in_shell and prog in DIR_CHANGERS | SOURCERS:
         effect = dir_effect(prog, args, d, piped, compound)
     return effect
 

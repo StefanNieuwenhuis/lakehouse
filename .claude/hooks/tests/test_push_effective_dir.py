@@ -118,8 +118,6 @@ class EffectiveDirTest(RepoTestCase):
     def test_cd_forms(self):
         for cmd in (
             "cd {d} && git push",
-            "cd {d}; git push",
-            "cd {d}\ngit push",
             "cd -- {d} && git push",
             "cd -P {d} && git push",
             "cd {d} 2>/dev/null && git push",
@@ -151,11 +149,14 @@ class EffectiveDirTest(RepoTestCase):
         missing = os.path.join(self.parent, "missing")
         self.assertAllowedIn(self.wt, f"cd {missing} || git push")
         self.assertBlockedIn(self.main, f"cd {missing} || git push")
-        # A cd into an existing directory is taken to succeed: no push runs.
-        self.assertAllowedIn(self.main, f"cd {self.wt} || git push")
-        # `&&` after the cd: a failing `false` runs the `;` push in wt, still.
-        self.assertAllowedIn(self.main, f"cd {self.wt} && false; git push")
-        self.assertBlockedIn(self.wt, f"cd {self.main} && false; git push")
+        # Any cd may fail, so `||`, `;` and newline after it keep the old
+        # directory too: from main they block even when the cd target exists.
+        self.assertAllowedIn(self.wt, f"cd {self.main} || git push")
+        for sep in (" || ", "; ", "\n", " && false; "):
+            with self.subTest(sep=sep):
+                self.assertBlockedIn(self.main, f"cd {self.wt}{sep}git push")
+                if sep != " || ":
+                    self.assertBlockedIn(self.wt, f"cd {self.main}{sep}git push")
 
     def test_subshell_cd_does_not_outlast_the_subshell(self):
         self.assertBlockedIn(self.main, f"(cd {self.wt}) && git push")
@@ -166,6 +167,77 @@ class EffectiveDirTest(RepoTestCase):
         self.assertBlockedIn(self.wt, f"cd {self.main} && echo $(git push)")
         self.assertBlockedIn(self.wt, f"cd {self.wt} && echo $(git push)")
         self.assertAllowedIn(self.wt, "echo $(git push)")
+
+
+class ChildProcessCdTest(RepoTestCase):
+    """Review of PR #102: a cd that runs in a child process (behind env, nohup,
+    sudo or exec, or called by path) does not move the shell, so a bare push
+    after it is still checked in the session's directory."""
+
+    def test_child_process_cd_does_not_move_the_push_from_main(self):
+        for wrap in (
+            "env cd {wt}",
+            "nohup cd {wt}",
+            "sudo cd {wt}",
+            "exec cd {wt}",
+            "/usr/bin/cd {wt}",
+            "env builtin cd {wt}",
+            "/usr/bin/builtin cd {wt}",
+            "env eval 'cd {wt}'",
+            "sudo eval 'cd {wt}'",
+            "env pushd {wt}",
+            "env chdir {wt}",
+            "env FOO=1 cd {wt}",
+            "/usr/bin/env cd {wt}",
+            "/usr/bin/time cd {wt}",
+            "builtin /usr/bin/cd {wt}",
+        ):
+            for sep in ("; ", " && "):
+                cmd = wrap.format(wt=self.wt) + sep + "git push"
+                with self.subTest(cmd=cmd):
+                    self.assertBlockedIn(self.main, cmd)
+
+    def test_shell_builtin_forms_still_move_it(self):
+        for wrap in (
+            "builtin cd {wt}",
+            "command cd {wt}",
+            "time cd {wt}",
+            "FOO=1 cd {wt}",
+            "eval 'cd {wt}'",
+            "builtin eval 'cd {wt}'",
+        ):
+            cmd = wrap.format(wt=self.wt) + " && git push"
+            with self.subTest(cmd=cmd):
+                self.assertAllowedIn(self.main, cmd)
+
+    def test_wrapped_commands_keep_their_other_rules(self):
+        for cmd in (
+            "sudo rm -rf /",
+            "env rm -rf /",
+            "nohup git push origin main",
+            "env git push",
+            "sudo cd {wt} && rm -rf /",
+            "env cd {wt} && git push origin main",
+        ):
+            with self.subTest(cmd=cmd):
+                self.assertBlockedIn(self.main, cmd.format(wt=self.wt))
+
+    def test_redefined_cd_is_unresolvable(self):
+        for cmd in (
+            "cd() {{ :; }}; cd {wt} && git push",
+            "cd() ( : ); cd {wt} && git push",
+            "function cd {{ :; }}; cd {wt} && git push",
+            "alias cd=true\ncd {wt} && git push",
+            "enable -n cd; cd {wt} && git push",
+        ):
+            with self.subTest(cmd=cmd):
+                self.assertBlockedIn(self.main, cmd.format(wt=self.wt))
+
+    def test_message_text_does_not_move_the_push(self):
+        # A multi-line message is checked as a command line, in the session cwd.
+        msg = f"x\ncd {self.wt} && git push"
+        self.assertBlockedIn(self.main, f"git commit -m '{msg}'")
+        self.assertBlockedIn(self.main, f"cd {self.wt} && git commit -m '{msg}'")
 
 
 class FailClosedTest(RepoTestCase):
