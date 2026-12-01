@@ -153,8 +153,11 @@ O=lh-ops.svc.cluster.local
 # changed node IP or port is reported instead of silently cutting off the
 # CNPG operator and instances. Read-only kubectl, no Secrets.
 echo "==> verify-netpol: API server endpoint vs deployed allow-*-to-apiserver policies"
-live_ips="$(kc -n default get endpointslice kubernetes -o jsonpath='{.endpoints[*].addresses[*]}' | tr ' ' '\n' | sort -u | tr '\n' ' ')"
-live_port="$(kc -n default get endpointslice kubernetes -o jsonpath='{.ports[?(@.name=="https")].port}')"
+# A failed read leaves live_ips/live_port empty, which is reported as a FAIL
+# below (not a silent exit under set -e).
+live_ips="$(kc -n default get endpointslice kubernetes -o jsonpath='{.endpoints[*].addresses[*]}' \
+  | tr ' ' '\n' | sort -u | tr '\n' ' ')" || live_ips=""
+live_port="$(kc -n default get endpointslice kubernetes -o jsonpath='{.ports[?(@.name=="https")].port}')" || live_port=""
 live="${live_ips}port ${live_port}"
 for np in lh-ops/allow-cnpg-operator-to-apiserver lh-storage/allow-cnpg-instances-to-apiserver; do
   np_ips="$(kc -n "${np%%/*}" get networkpolicy "${np#*/}" -o jsonpath='{.spec.egress[*].to[*].ipBlock.cidr}' 2>/dev/null \
@@ -162,7 +165,10 @@ for np in lh-ops/allow-cnpg-operator-to-apiserver lh-storage/allow-cnpg-instance
   np_port="$(kc -n "${np%%/*}" get networkpolicy "${np#*/}" -o jsonpath='{.spec.egress[*].ports[*].port}' 2>/dev/null \
     | tr ' ' '\n' | sort -u | tr '\n' ' ' | sed 's/ $//')" || np_port=""
   pol="${np_ips}port ${np_port}"
-  if [ -n "$live_ips" ] && [ -n "$live_port" ] && [ "$pol" = "$live" ]; then
+  if [ -z "$live_ips" ] || [ -z "$live_port" ]; then
+    echo "FAIL  API server allow not checked: $np; could not read the IPs and https port of EndpointSlice default/kubernetes"
+    fails=$((fails + 1))
+  elif [ "$pol" = "$live" ]; then
     echo "PASS  API server allow matches the live endpoint: $np -> ${live_ips}port $live_port"
   else
     echo "FAIL  API server allow is stale: $np has '${pol}', EndpointSlice default/kubernetes has '${live}'; rerun \`make deploy\` to re-render the policies"

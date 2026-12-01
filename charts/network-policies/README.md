@@ -35,7 +35,10 @@ DNAT of `kubernetes.default.svc:443`). The chart reads EndpointSlice
 `default/kubernetes` at install time (Helm `lookup`). Under `helm template`
 there is no cluster, so it renders the fallback `192.168.49.2:8443`, which is
 an ASSUMPTION (minikube's first docker-network node IP) and is marked as such
-in `values.yaml`.
+in `values.yaml`. The IP is fixed at install time, so `make verify-netpol`
+compares the deployed `allow-*-to-apiserver` policies with the live
+EndpointSlice and prints a FAIL telling you to rerun `make deploy` when they
+drift.
 
 The API server → webhook allow uses `ipBlock` with the node IP. ASSUMPTION
 (documented in `templates/ops.yaml`): with the docker driver the API server
