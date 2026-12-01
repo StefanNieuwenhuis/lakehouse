@@ -4,7 +4,7 @@ Date: 2026-11-28
 
 ## Status
 
-Accepted. Approved by the user on 2026-11-28 as "Accepted (conditional)", amended after the PR #14 review, and confirmed with client conditions by the object-store spike (issue #3) on 2026-11-28. See the amendment at the end: remote signing stays, every PyIceberg client runs with one worker until the lift rule there is met (upstream apache/iceberg-python#4414 fixed in a pinned release, plus 10 consecutive clean round trips at default workers), and deletes go through Lakekeeper. Amended on 2026-11-30 for manual S3 key rotation (#66, #67): see the second amendment at the end.
+Accepted. Approved by the user on 2026-11-28 as "Accepted (conditional)", amended after the PR #14 review, and confirmed with client conditions by the object-store spike (issue #3) on 2026-11-28. See the amendment at the end: remote signing stays, every PyIceberg client runs with one worker until the lift rule there is met (upstream apache/iceberg-python#4414 fixed in a pinned release, plus 10 consecutive clean round trips at default workers), and deletes go through Lakekeeper. Amended on 2026-11-30 for manual S3 key rotation (#66, #67): see the second amendment at the end. Amended on 2026-12-01 for the startup-log scan as a second decryption path (#12, #70): see the third amendment at the end.
 
 The original condition was that the object-store spike (ADR-0002) confirms the write-access mechanism, remote signing through PyIceberg's `FsspecFileIO` against SeaweedFS. The secrets and auth decisions weren't affected by the condition.
 
@@ -31,7 +31,7 @@ In the PR #14 review, the user asked for credentials to be encrypted, and not st
 ### Secret generation and storage
 
 - Credentials live in **`.env.dev.sops`** in the repo root. It is a dotenv file encrypted with **SOPS and age**, and it stays **gitignored** (`.env.dev*`). The age private key is in `~/.config/sops/age/keys.txt` (mode 0600), outside the repo. `make secrets` generates it if it is missing. The age recipient is derived from that key file, so no `.sops.yaml` with a personal key goes into git.
-- `make secrets` (owned by platform-engineer) is the **only path that decrypts**:
+- `make secrets` (owned by platform-engineer) is the **only path that decrypts and applies** Secrets. The read-only startup-log scan is the one other decryption path (see the amendment "Second decryption path: the startup-log scan"):
   1. if `.env.dev.sops` is missing, it generates random values in memory and writes them only in encrypted form;
   2. if the file exists, it decrypts **in memory**, adds any missing keys, and never changes or rotates existing values. The only exception is the explicit opt-in `make secrets ROTATE=s3` for the S3 Secrets (#66, see the amendment "Manual S3 key rotation");
   3. it applies each value as a Kubernetes Secret **only in the namespaces that consume it** (table below), idempotently, by piping into `kubectl apply`. The apply step holds the cluster lock (ADR-0006).
@@ -87,7 +87,7 @@ The settings and hook changes are test-engineer work and ship in their own small
 | `kubectl port-forward` plus direct API calls (Postgres, S3, Lakekeeper) | Not blocked. Using a service doesn't reveal its credential by itself. Mitigated by review |
 | Application logs (`kubectl logs`) printing credentials | Not blocked. Mitigated: our Jobs never log values, and a Phase 1 check (issue for the leak guards) scans the startup logs of every Phase 1 component for the decrypted secret values in-process and prints only pass/fail, never the values |
 | Node access (`minikube ssh`, `docker exec` into the node) can read the etcd key and mounted Secrets | Not blocked in Phase 1, because cluster checks need it. Mitigated by wrapping the etcd check in a make target. Blocking direct node access is a candidate for a later hook PR |
-| Agent-authored code run through `make` or scripts that prints secrets | Not blockable by the hook. Mitigated by PR review, `make secrets` being the only decryption path, and gitleaks |
+| Agent-authored code run through `make` or scripts that prints secrets | Not blockable by the hook. Mitigated by PR review, decryption being limited to two make paths (`make secrets` and `make secrets-log-scan`, see the third amendment), and gitleaks |
 
 ### Lakekeeper auth
 
@@ -215,3 +215,21 @@ Context: the PR #65 review (#11) found that the bootstrap Job stores the S3 key 
 - **An unscoped override flag for `make secrets`** (apply every differing Secret). Rejected: a changed Postgres password or Lakekeeper encryption key locks Lakekeeper out of its database or its stored credentials, so one flag would turn a lost `.env.dev.sops` into silent damage instead of a refusal.
 - **A separate `make rotate-s3` target** that runs all rotation steps. Rejected: it automates a rare, user-driven sequence, and it would need cluster writes (the SeaweedFS restart) inside a make target. The scoped opt-in on `make secrets` is enough, and rotation stays a manual sequence, so no rotation make target exists (#66, out of scope).
 - **Leave rotation out of scope.** Rejected: a stale warehouse credential makes every client request fail with 403 until someone repairs it by hand or rebuilds the cluster.
+
+## Amendment (2026-12-01, #12 and #70): second decryption path: the startup-log scan
+
+Context: the Decision said `make secrets` is the only path that decrypts. The startup-log check named under "Residual risks" (#12, PR #69) has to compare logs against the decrypted values, so it decrypts `.env.dev.sops` too.
+
+### Decryption paths
+
+- **Two make paths decrypt `.env.dev.sops`. Nothing else does.**
+  1. `make secrets` and `make secrets-verify`, through `scripts/secrets.sh` (platform-engineer). `make secrets` applies the Secrets as described under "Secret generation and storage"; `make secrets-verify` prints digests only.
+  2. `make secrets-log-scan`, through `tests/smoke/secrets_log_scan.sh` (test-engineer). `make smoke-phase1` runs it after the smoke Job.
+- `make secrets-log-scan` is **read-only**: it lists pods and Jobs and reads their logs in `lh-storage`, `lh-catalog` and `lh-ops`, and writes nothing to the cluster or to `.env.dev.sops`. It prints only per-pod PASS/FAIL and the names of matching keys, never a value or a log line.
+- Both paths share the same rules: they run under the cluster lock, decrypt **in memory inside the make recipe** with the pinned `sops`, never write plaintext to disk, never enable xtrace, and name keys, not values, in their output and errors.
+- Agents still never run `sops` directly. The hook and `permissions.deny` rules under "Agent-leak guards" are unchanged; the hook doesn't inspect `make` targets, so a new decryption path needs an amendment to this ADR.
+
+### Consequences of the second path
+
+- Two scripts now hold decrypted values, so review of either script checks the shared rules above.
+- `make secrets-log-scan` gives a test that the startup logs carry no credential, without anyone reading a Secret or a value.
