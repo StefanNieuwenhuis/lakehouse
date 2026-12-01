@@ -4,7 +4,7 @@ Date: 2026-12-01
 
 ## Status
 
-Proposed. Implementation: #89 (wave 8). It lands after the two wave 8 hook fixes, #87 (bracket ranges on Python 3.9) and #88 (`git push` directory).
+Accepted. Approved by the user on 2026-12-01. Implementation: #89 (wave 7). It lands after the two wave 7 hook fixes, #87 (bracket ranges on Python 3.9) and #88 (`git push` directory).
 
 ## Context
 
