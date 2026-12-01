@@ -6,6 +6,7 @@ map to the acceptance criteria: concurrent acquires serialise, stale takeover,
 re-entrant nesting, release on failure, and deploy/undeploy take the lock.
 """
 
+import contextlib
 import os
 import shutil
 import signal
@@ -193,8 +194,11 @@ def test_timeout_fails_and_names_the_holder(lock_env, tmp_path):
         assert f"pid {owner_pid}" in res.stderr
         assert read_owner(lock_env)["target"] == "holder-target"
     finally:
+        # The holder may exit between poll() and killpg(); don't let that
+        # ProcessLookupError hide a failing assertion above.
         if holder.poll() is None:
-            os.killpg(holder.pid, signal.SIGTERM)
+            with contextlib.suppress(ProcessLookupError):
+                os.killpg(holder.pid, signal.SIGTERM)
         holder.wait(timeout=10)
     # 143 is the TERM trap's exit code: the holder was still holding the lock
     # when signalled (not a normal exit after its command) and released it
