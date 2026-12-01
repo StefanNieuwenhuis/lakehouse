@@ -41,13 +41,38 @@ fail() {
 
 # Print file $1 with every occurrence of either S3 key replaced, as a literal
 # string (awk index, no regex), so no key material reaches the log. Used only
-# on bodies that are printed, never to parse JSON.
+# on bodies that are printed, never to parse JSON. Each key is hidden in its
+# raw form and in its JSON-escaped form (#107: a body that echoes a key with
+# `"` or `\` shows it as `\"` or `\\`); the escaped forms come from jq, see
+# ID_JSON and SECRET_JSON below. awk reads all four from its environment, so
+# none is in argv. Longer forms are replaced first, so a raw key that is part
+# of an escaped one cannot leave a fragment behind. The scan moves past each
+# replacement, so a key that occurs in "[REDACTED]" cannot loop forever, and
+# an empty form is skipped, so it never redacts everything.
 redact() {
-  awk 'BEGIN { k[1] = ENVIRON["AWS_ACCESS_KEY_ID"]; k[2] = ENVIRON["AWS_SECRET_ACCESS_KEY"] }
-       { for (j = 1; j <= 2; j++) {
-           if (k[j] == "") continue
-           while ((i = index($0, k[j])) > 0)
-             $0 = substr($0, 1, i - 1) "[REDACTED]" substr($0, i + length(k[j]))
+  RK1="$AWS_ACCESS_KEY_ID" RK2="$AWS_SECRET_ACCESS_KEY" \
+  RK3="$ID_JSON" RK4="$SECRET_JSON" \
+  awk 'BEGIN {
+         n = 0
+         for (j = 1; j <= 4; j++) {
+           v = ENVIRON["RK" j]
+           if (v == "") continue
+           dup = 0
+           for (m = 1; m <= n; m++) if (k[m] == v) dup = 1
+           if (dup) continue
+           # insertion sort, longest first
+           for (m = n; m >= 1 && length(k[m]) < length(v); m--) k[m + 1] = k[m]
+           k[m + 1] = v
+           n++
+         }
+       }
+       { for (j = 1; j <= n; j++) {
+           out = ""; rest = $0
+           while ((i = index(rest, k[j])) > 0) {
+             out = out substr(rest, 1, i - 1) "[REDACTED]"
+             rest = substr(rest, i + length(k[j]))
+           }
+           $0 = out rest
          }
          print }' "$1"
 }
@@ -67,6 +92,14 @@ for var in AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY; do
   esac
 done
 val=""
+# JSON-escaped form of each key, without the outer quotes, for redact().
+# jq reads the keys from its environment, so they are not in argv. @json
+# escapes every character that JSON escapes; the control-character check
+# above means the result never ends in a newline that $(...) would strip.
+ID_JSON="$("$JQ" -rn 'env.AWS_ACCESS_KEY_ID | @json | .[1:-1]')" ||
+  fail "jq could not JSON-escape AWS_ACCESS_KEY_ID"
+SECRET_JSON="$("$JQ" -rn 'env.AWS_SECRET_ACCESS_KEY | @json | .[1:-1]')" ||
+  fail "jq could not JSON-escape AWS_SECRET_ACCESS_KEY"
 # curl splits `user = "<id>:<secret>"` at the first colon, so a colon in the
 # access key id would shift part of it into the secret.
 case "$AWS_ACCESS_KEY_ID" in

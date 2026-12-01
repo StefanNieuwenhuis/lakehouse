@@ -498,16 +498,10 @@ def test_failed_credential_sync_fails_and_shows_redacted_body(run_bootstrap, cod
     assert "storage credential: synced" not in res.stdout
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason=(
-        "redact() replaces the raw key only; a response body that echoes a key "
-        'JSON-escaped (\\" or \\\\) is printed unredacted (follow-up #107)'
-    ),
-)
 def test_failed_credential_sync_redacts_json_escaped_keys(run_bootstrap):
     body = json.dumps({"echo": [NASTY_ID, NASTY_SECRET]})
     escaped_id = json.dumps(NASTY_ID)[1:-1]
+    escaped_secret = json.dumps(NASTY_SECRET)[1:-1]
     res = run_bootstrap(
         routes(cred_code=500, cred_body=body),
         key_id=NASTY_ID,
@@ -515,6 +509,9 @@ def test_failed_credential_sync_redacts_json_escaped_keys(run_bootstrap):
     )
     assert res.returncode != 0
     assert escaped_id not in res.stdout
+    assert escaped_secret not in res.stdout
+    assert NASTY_ID not in res.stdout
+    assert NASTY_SECRET not in res.stdout
 
 
 # --- idempotency --------------------------------------------------------------
