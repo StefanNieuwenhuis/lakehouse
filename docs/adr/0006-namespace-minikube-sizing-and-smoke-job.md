@@ -4,7 +4,7 @@ Date: 2026-11-28
 
 ## Status
 
-Accepted, amended after the PR #14 review, and amended for the smoke gate after the object-store spike (issue #3) on 2026-11-28. The namespace-per-layer layout is decided (PR #14 merged). It replaces the earlier single `dev` namespace. See the spike #3 amendment at the end: the smoke Job runs its round trip 5 times in a row with one PyIceberg worker, any 403 fails the gate, there are no retries, and drops go through Lakekeeper. Amended again by issue #20 (2026-11-29): the cluster lock covers `smoke-phase*`, and the file-ownership rows for `tools/`, `.claude/commands/`, `graphify-out/` and `.gitattributes` are added. Amended on 2026-11-29 (issue #7): the `lh-storage` storage quota is 64 GiB, not 40 GiB, because the SeaweedFS volume server PVC is 50 GiB. See the issue #7 amendment at the end.
+Accepted, amended after the PR #14 review, and amended for the smoke gate after the object-store spike (issue #3) on 2026-11-28. The namespace-per-layer layout is decided (PR #14 merged). It replaces the earlier single `dev` namespace. See the spike #3 amendment at the end: the smoke Job runs its round trip 5 times in a row with one PyIceberg worker, any 403 fails the gate, there are no retries, and drops go through Lakekeeper. Amended again by issue #20 (2026-11-29): the cluster lock covers `smoke-phase*`, and the file-ownership rows for `tools/`, `.claude/commands/`, `graphify-out/` and `.gitattributes` are added. Amended on 2026-11-29 (issue #7): the `lh-storage` storage quota is 64 GiB, not 40 GiB, because the SeaweedFS volume server PVC is 50 GiB. See the issue #7 amendment at the end. Amended on 2026-12-01 (issue #78): test-engineer owns all of `tests/`. See the issue #78 amendment at the end.
 
 ## Context
 
@@ -106,10 +106,11 @@ The top-level `Makefile` is thin and includes one file per area, each with one o
 - `deploy` runs `secrets`, installs all charts into their `lh-` namespaces in dependency order (CNPG operator, Postgres, SeaweedFS, Lakekeeper), waits for readiness, then runs `bootstrap`. `bootstrap` runs as an in-cluster Job in `lh-catalog`.
 - `undeploy` runs `helm uninstall -n lh-<ns>` per release, in reverse order.
 
-Other paths with one owner (amended by issue #20):
+Other paths with one owner (amended by issues #20 and #78):
 
 | Path | Owner |
 |---|---|
+| `tests/` (all of it, including `tests/smoke/`) | test-engineer |
 | `tools/` (for example `tools/board.sh`) | test-engineer |
 | `graphify-out/`, `.gitattributes` | test-engineer |
 | `.claude/commands/` | orchestrator |
@@ -194,3 +195,11 @@ This amends the `lh-storage` storage cell in "Resource quotas". The rest of the 
 - **The quota is the effective cap:** the minikube hostpath provisioner doesn't enforce PVC sizes, so a pod can write past its claim until the node disk fills. The dev node's disk (`df -h /var`) is 126G in total with 80G free.
 - **Resizing is manual and destroys data:** StorageClass `standard` has `allowVolumeExpansion: false`, and StatefulSet `volumeClaimTemplates` are immutable. `make undeploy` keeps PVCs. To change a PVC size, the StatefulSet and its PVC must be deleted by hand (data loss), then `make deploy` runs again. No make target does this.
 - Changing the `lh-storage` storage quota again needs a new amendment to this ADR.
+
+## Amendment (2026-12-01, issue #78): test-engineer owns tests/
+
+This amends the "Other paths with one owner" table under "Makefile structure and target ownership". The rest of the decision is unchanged.
+
+- **Ownership:** test-engineer owns all of `tests/`, including `tests/smoke/` and any future subdirectory. One `tests/` row replaces the separate `tests/smoke/` entry.
+- **Before:** only `tests/smoke/` was listed. `tests/charts/`, `tests/conventions/`, `tests/fixtures/`, `tests/make/`, `tests/scripts/` and `tests/tools/` were unlisted, so they defaulted to Stefan. The PR #96 review raised this.
+- **No moves:** no test file moves. The smoke Job still builds its image from `tests/smoke/`, as "Smoke test" describes.
