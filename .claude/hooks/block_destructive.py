@@ -39,6 +39,19 @@ The rules apply to every simple command in a chained line (&&, ||, ;, |, &, newl
 parentheses), after stripping leading VAR=value assignments and wrappers such as
 env and sudo. The script of `sh -c`, `bash -c` and `eval` is checked the same way.
 
+Message data (issue #52). A quoted argument is one word, not a command, so a
+single-line `git commit -m "..."` or `gh issue|pr create|comment|edit --title/--body
+"..."` may mention a guarded command. Single-quoted text is inert; `$(...)` and
+backticks in double-quoted text are still checked as commands. The rule is narrow:
+  - in `git commit` and `gh issue|pr create|comment|edit`, an argument with a newline
+    in it is not data: it is checked as a command line
+  - any other `gh` subcommand (extensions, aliases, which may run shell) gets no data
+    rule: every argument, and every flag value, is checked as a command line
+  - heredocs stay checked as commands; long text goes through -F or --body-file
+  - the secret-path rule still applies to message text, word by word
+If the line cannot be parsed (an unterminated quote), quotes protect nothing: the
+line is checked once split on separators and once split on quotes as well.
+
 This hook fails closed: any internal error, malformed or empty input included, prints
 a short message on stderr and exits 2, so the command is blocked.
 
@@ -132,6 +145,14 @@ ENV_FILE_SAMPLES = (".env", ".env.dev", ".env.dev.sops")
 SOPS_ALLOWED = {"--version", "--help"}
 USE_SECRETS_VERIFY = "Check Secrets with `make secrets-verify` (digests only)."
 
+# Message data rule (issue #52).
+QUOTES = "'\""
+GIT_GLOBAL_VALUE_FLAGS = {"-C", "-c", "--git-dir", "--work-tree", "--namespace"}
+GH_GLOBAL_VALUE_FLAGS = {"-R", "--repo"}
+GH_DATA_COMMANDS = {
+    (group, verb) for group in ("issue", "pr") for verb in ("create", "comment", "edit")
+}
+
 
 class Blocked(Exception):
     """Raised by a check when a command must be blocked."""
@@ -157,7 +178,12 @@ def tokenize(command):
         # Fall back to splitting on separators and whitespace, so a chained command
         # is still checked part by part.
         warn(f"could not parse the command as shell ({exc}); using a plain split")
-        return re.findall(r"[;&|\n()<>]+|[^\s;&|()<>]+", command)
+        plain = re.findall(r"[;&|\n()<>]+|[^\s;&|()<>]+", command)
+        # Quotes protect nothing in a line that does not parse (issue #52): check it
+        # a second time with every quote as a command boundary, so the text after
+        # an unterminated quote is checked as a command, not passed as data.
+        by_quote = re.findall(r"['\"]+|[;&|\n()<>]+|[^\s;&|()<>'\"]+", command)
+        return plain + [";"] + [";" if t[0] in QUOTES else t for t in by_quote]
 
 
 def backtick_end(command, start):
@@ -453,17 +479,59 @@ def check_age(args):
             )
 
 
-def git_subcommand(args):
+def first_positional(args, value_flags):
+    """Return (index, word) of the first argument that is not a flag or its value."""
     i = 0
     while i < len(args):
         a = args[i]
-        if a in {"-C", "-c", "--git-dir", "--work-tree", "--namespace"}:
+        if a in value_flags:
             i += 2
         elif a.startswith("-"):
             i += 1
         else:
-            return a
-    return None
+            return i, a
+    return None, None
+
+
+def git_subcommand(args):
+    return first_positional(args, GIT_GLOBAL_VALUE_FLAGS)[1]
+
+
+def gh_subcommand(args):
+    """Return the (group, verb) pair of a gh call, found as git_subcommand does."""
+    i, group = first_positional(args, GH_GLOBAL_VALUE_FLAGS)
+    if group is None:
+        return None, None
+    return group, first_positional(args[i + 1 :], GH_GLOBAL_VALUE_FLAGS)[1]
+
+
+def command_texts(arg):
+    """Return the texts in an argument to check as command lines: the argument
+    itself and, for a flag, its value (`--body=v`, `-bv`)."""
+    texts = [arg]
+    if arg.startswith("--") and "=" in arg:
+        texts.append(arg.split("=", 1)[1])
+    elif arg.startswith("-") and not arg.startswith("--") and len(arg) > 2:
+        texts.append(arg[2:])
+    return texts
+
+
+def check_message_args(prog, args, ctx, depth):
+    """Apply the message data rule (issue #52) to git and gh arguments.
+
+    In `git commit` and `gh issue|pr create|comment|edit`, a single-line argument is
+    data; an argument with a newline is checked as a command line. Any other gh
+    subcommand, an extension or alias included, has every argument checked.
+    """
+    if prog == "gh" and gh_subcommand(args) not in GH_DATA_COMMANDS:
+        inspected = args
+    elif (prog == "git" and git_subcommand(args) == "commit") or prog == "gh":
+        inspected = [a for a in args if "\n" in a]
+    else:
+        return
+    for arg in inspected:
+        for text in command_texts(arg):
+            check_line(text, ctx, depth + 1)
 
 
 def expand_home(path):
@@ -475,7 +543,8 @@ def expand_home(path):
 def secret_path_reason(token):
     """Return why a token names a secret path, or None."""
     token = REDIRECTION.sub("", token).strip("\"'`")
-    for piece in [token] + re.split(r"[=:,]", token):
+    # Whitespace too, so quoted message text is checked word by word (issue #52).
+    for piece in [token] + re.split(r"[=:,\s]", token):
         path = expand_home(piece.strip("\"'`"))
         normalized = os.path.normpath(path)
         parts = [c for c in path.split("/") if c]
@@ -669,6 +738,9 @@ def check_simple(c, ctx, depth):
         check_minikube(args)
     elif prog == "git":
         check_git(args, ctx.cwd)
+        check_message_args(prog, args, ctx, depth)
+    elif prog == "gh":
+        check_message_args(prog, args, ctx, depth)
     elif prog == "rm":
         check_rm(args, ctx.cwd, ctx.repo())
     elif prog == "sops":
