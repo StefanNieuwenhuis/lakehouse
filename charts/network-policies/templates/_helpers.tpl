@@ -36,6 +36,9 @@ else the live EndpointSlice default/kubernetes (Helm lookup, empty under
 {{- if $slice -}}
 {{- $port := 0 -}}
 {{- range $slice.ports -}}{{- if eq (.name | default "") "https" -}}{{- $port = .port -}}{{- end -}}{{- end -}}
+{{- if not $port -}}
+{{- fail "network-policies: EndpointSlice default/kubernetes has no port named https; set apiServer.endpoints (ip and port) explicitly" -}}
+{{- end -}}
 {{- range $slice.endpoints -}}
 {{- range .addresses -}}
 {{- $eps = append $eps (dict "ip" . "port" $port) -}}

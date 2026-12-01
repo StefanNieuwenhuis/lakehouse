@@ -42,6 +42,10 @@ spec:
 ---
 # Flow: smoke Job (lh-ops) -> SeaweedFS S3. Ingress half; the egress half is
 # allow-smoke-to-s3-egress in lh-ops.
+# Label-based allow (inherent to NetworkPolicy): any lh-ops pod labelled
+# app.kubernetes.io/name=smoke-phase1 gets it, not only the smoke Job. Only
+# someone who can create pods in lh-ops can use that (verify-netpol's
+# control pod relies on it).
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
@@ -148,6 +152,10 @@ spec:
 # Flow: CNPG operator (lh-ops) -> instances, status port 8000 and 5432.
 # Ingress half; the egress half is allow-cnpg-operator-to-instances-egress
 # in lh-ops.
+# No instance-to-instance allow: fine at instances: 1
+# (charts/postgres/values.yaml). Raising instances needs a new allow between
+# CNPG instances (5432 for replication and status 8000) and a matrix row in
+# docs/architecture.md, or replication breaks.
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:

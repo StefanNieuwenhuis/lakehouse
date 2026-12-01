@@ -132,6 +132,10 @@ spec:
 #   bootstrap Job (lh-catalog) -> Lakekeeper;
 #   smoke Job (lh-ops) -> Lakekeeper REST (ingress half; the egress half is
 #   allow-smoke-to-lakekeeper-egress in lh-ops).
+# Label-based allow (inherent to NetworkPolicy): any lh-ops pod labelled
+# app.kubernetes.io/name=smoke-phase1 gets it, not only the smoke Job. Only
+# someone who can create pods in lh-ops can use that (verify-netpol's
+# control pod relies on it).
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:

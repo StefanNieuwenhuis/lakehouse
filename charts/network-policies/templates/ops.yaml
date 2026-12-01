@@ -7,6 +7,10 @@ lh-ops: the CNPG operator and the Phase 1 smoke Job.
 # Flow: smoke Job -> Lakekeeper REST (Iceberg REST and remote signing,
 # TCP 8181). Egress half; the ingress half is allow-lakekeeper-ingress in
 # lh-catalog.
+# Label-based allow (inherent to NetworkPolicy): any lh-ops pod labelled
+# app.kubernetes.io/name=smoke-phase1 gets it, not only the smoke Job. Only
+# someone who can create pods in lh-ops can use that (verify-netpol's
+# control pod relies on it).
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
@@ -33,6 +37,10 @@ spec:
 # Flow: smoke Job -> SeaweedFS S3 (signed data traffic straight to the
 # store). Egress half; the ingress half is allow-smoke-to-s3-ingress in
 # lh-storage.
+# Label-based allow (inherent to NetworkPolicy): any lh-ops pod labelled
+# app.kubernetes.io/name=smoke-phase1 gets it, not only the smoke Job. Only
+# someone who can create pods in lh-ops can use that (verify-netpol's
+# control pod relies on it).
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:

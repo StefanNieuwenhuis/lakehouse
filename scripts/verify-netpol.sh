@@ -21,6 +21,9 @@
 # Any other result (for example a DNS failure, exit 6, or a refused
 # connection, exit 7, which means the path is open) is an ERROR and fails
 # the run, so a probe that cannot resolve names never counts as blocked.
+# It also checks that the API server ipBlock/port in the deployed
+# allow-*-to-apiserver policies still match EndpointSlice default/kubernetes
+# (FAIL means: rerun `make deploy`).
 # Each check prints PASS or FAIL; the script exits 1 on any FAIL or ERROR,
 # in particular on any unexpected success. The probe Pods are deleted on exit.
 #
@@ -125,7 +128,7 @@ check() {
   out="$(kc -n "$ns" exec "$pod" -- curl -s -o /dev/null --connect-timeout "$timeout" \
     --max-time $((timeout + 2)) -w '%{time_connect}' "http://$host:$port/" 2>/dev/null)" || rc=$?
   tc="${out:-0}"
-  if [ "$tc" != "0" ] && [ "$tc" != "0.000000" ] && [ -n "$tc" ]; then
+  if [ "$tc" != "0" ] && [ "$tc" != "0.000000" ]; then
     got=reachable
   elif [ "$rc" -eq 28 ]; then
     got=blocked
@@ -143,6 +146,29 @@ check() {
 S=lh-storage.svc.cluster.local
 C=lh-catalog.svc.cluster.local
 O=lh-ops.svc.cluster.local
+
+# The API server allows pin the IP:port of EndpointSlice default/kubernetes
+# at install time (Helm lookup in charts/network-policies). Compare the live
+# slice with what the deployed allow-*-to-apiserver policies carry, so a
+# changed node IP or port is reported instead of silently cutting off the
+# CNPG operator and instances. Read-only kubectl, no Secrets.
+echo "==> verify-netpol: API server endpoint vs deployed allow-*-to-apiserver policies"
+live_ips="$(kc -n default get endpointslice kubernetes -o jsonpath='{.endpoints[*].addresses[*]}' | tr ' ' '\n' | sort -u | tr '\n' ' ')"
+live_port="$(kc -n default get endpointslice kubernetes -o jsonpath='{.ports[?(@.name=="https")].port}')"
+live="${live_ips}port ${live_port}"
+for np in lh-ops/allow-cnpg-operator-to-apiserver lh-storage/allow-cnpg-instances-to-apiserver; do
+  np_ips="$(kc -n "${np%%/*}" get networkpolicy "${np#*/}" -o jsonpath='{.spec.egress[*].to[*].ipBlock.cidr}' 2>/dev/null \
+    | tr ' ' '\n' | sed 's#/32$##' | sort -u | tr '\n' ' ')" || np_ips=""
+  np_port="$(kc -n "${np%%/*}" get networkpolicy "${np#*/}" -o jsonpath='{.spec.egress[*].ports[*].port}' 2>/dev/null \
+    | tr ' ' '\n' | sort -u | tr '\n' ' ' | sed 's/ $//')" || np_port=""
+  pol="${np_ips}port ${np_port}"
+  if [ -n "$live_ips" ] && [ -n "$live_port" ] && [ "$pol" = "$live" ]; then
+    echo "PASS  API server allow matches the live endpoint: $np -> ${live_ips}port $live_port"
+  else
+    echo "FAIL  API server allow is stale: $np has '${pol}', EndpointSlice default/kubernetes has '${live}'; rerun \`make deploy\` to re-render the policies"
+    fails=$((fails + 1))
+  fi
+done
 
 echo "==> verify-netpol: controls (smoke-labelled pod in lh-ops, expected reachable)"
 check reachable lh-ops netpol-control "lakekeeper.$C" 8181 "control: smoke Job -> Lakekeeper REST"
