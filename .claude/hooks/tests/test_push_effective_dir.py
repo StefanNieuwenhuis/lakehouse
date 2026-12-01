@@ -233,6 +233,80 @@ class ChildProcessCdTest(RepoTestCase):
             with self.subTest(cmd=cmd):
                 self.assertBlockedIn(self.main, cmd.format(wt=self.wt))
 
+    def test_zsh_redefined_cd_is_unresolvable(self):
+        # Review r2 of PR #102: zsh forms that make a later cd not the builtin.
+        for cmd in (
+            "disable cd; cd {wt} && git push",
+            "functions[cd]=true; cd {wt} && git push",
+            "X=1 functions[cd]=true; cd {wt} && git push",
+            "trap 'cd {main}' DEBUG; cd {wt} && git push",
+            "setopt AUTO_PUSHD; cd {wt} && git push",
+            "unsetopt CHASE_LINKS; cd {wt} && git push",
+            "zmodload zsh/parameter; cd {wt} && git push",
+            "functions -c true cd; cd {wt} && git push",
+            "unfunction cd; cd {wt} && git push",
+        ):
+            with self.subTest(cmd=cmd):
+                self.assertBlockedIn(self.main, cmd.format(wt=self.wt, main=self.main))
+
+    def test_cd_function_defined_in_eval_is_unresolvable(self):
+        for cmd in (
+            "eval 'cd() {{ :; }}'; cd {wt} && git push",
+            "eval 'function cd {{ :; }}' && cd {wt} && git push",
+            "sh -c 'alias cd=true; cd {wt} && git push'",
+        ):
+            with self.subTest(cmd=cmd):
+                self.assertBlockedIn(self.main, cmd.format(wt=self.wt))
+
+    def test_cd_after_a_command_that_may_repoint_it_is_unresolvable(self):
+        link = os.path.join(self.parent, "link")
+        os.symlink(self.wt, link)
+        self.addCleanup(os.remove, link)
+        for cmd in (
+            # The symlink still points at wt when the hook runs.
+            "ln -sfn {main} {link}; cd {link} && git push",
+            "mv {link} {link}.old && ln -s {main} {link}; cd {link} && git push",
+            "./script.sh; cd {wt} && git push",
+            "make x && cd {wt} && git push",
+            "(ln -sfn {main} {link}); cd {link} && git push",
+            "ln -sfn {main} {link}; sh -c 'cd {link} && git push'",
+            "ln -sfn {main} {link}; eval 'cd {link} && git push'",
+            "ln -sfn {main} {link}; echo $(cd {link} && git push)",
+            "git worktree remove {wt}; cd {wt} && git push",
+            "git -c alias.x='!true' x; cd {wt} && git push",
+            "sudo ls; cd {wt} && git push",
+        ):
+            with self.subTest(cmd=cmd):
+                self.assertBlockedIn(
+                    self.main, cmd.format(wt=self.wt, main=self.main, link=link)
+                )
+
+    def test_cd_after_an_assignment_that_may_move_it_is_unresolvable(self):
+        for cmd in (
+            "HOME={wt}; cd ~ && git push",
+            "HOME={wt} cd ~ && git push",
+            "export HOME={wt}; cd ~ && git push",
+            "CDPATH={parent}; cd {wt} && git push",
+            "X=1; cd {wt} && git push",
+            "hash -d w={wt}; cd ~w && git push",
+            "cd ~w && git push",
+        ):
+            with self.subTest(cmd=cmd):
+                self.assertBlockedIn(
+                    self.main, cmd.format(wt=self.wt, parent=self.parent)
+                )
+
+    def test_safe_commands_before_cd_keep_it_resolvable(self):
+        for cmd in (
+            "true; cd {wt} && git push",
+            "echo hi && cd {wt} && git push",
+            "git status && cd {wt} && git push",
+            "git fetch -q; cd {wt} && git push",
+            "X=1 cd {wt} && git push",
+        ):
+            with self.subTest(cmd=cmd):
+                self.assertAllowedIn(self.main, cmd.format(wt=self.wt))
+
     def test_message_text_does_not_move_the_push(self):
         # A multi-line message is checked as a command line, in the session cwd.
         msg = f"x\ncd {self.wt} && git push"

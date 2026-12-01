@@ -136,9 +136,30 @@ CD_FLAGS = re.compile(r"-[LPeqs@]+")
 # them cannot move this shell. Only `command`, `time` and `builtin` (and leading
 # assignments) keep a builtin in this shell.
 CHILD_WRAPPERS = {"env", "sudo", "nohup", "exec"}
-# Commands that can make a later cd not the builtin (a function, alias or a
-# disabled builtin); after one, every cd in the line is unresolvable.
-SHELL_REDEFINERS = {"alias", "unalias", "enable", "shopt"}
+# Commands that can make a later cd not the builtin (a function, alias, a
+# disabled builtin, a shell option or a trap); after one, every cd in the line is
+# unresolvable. bash and zsh forms both, since the session shell may be either.
+SHELL_REDEFINERS = {
+    "alias", "unalias", "enable", "disable", "shopt", "setopt", "unsetopt",
+    "trap", "functions", "zmodload", "autoload", "typeset", "declare", "local",
+    "export", "readonly", "hash", "set", "unset", "unfunction",
+}  # fmt: skip
+# The only commands that may run before a cd without making it unresolvable: they
+# cannot redefine cd, change HOME or CDPATH, or repoint a directory or symlink.
+# Any other command (ln -sfn, mv, a script, ...) taints every later cd in the line.
+SAFE_BEFORE_CD = DIR_CHANGERS | {
+    "true", "false", ":", "echo", "printf", "pwd", "ls", "test", "[", "cat",
+    "git", "gh", "command", "time", "builtin",
+}  # fmt: skip
+# git subcommands that cannot repoint a directory (no worktree, no aliases).
+SAFE_GIT_BEFORE_CD = {
+    "status", "log", "diff", "show", "rev-parse", "branch", "fetch", "add",
+    "commit", "push", "pull", "remote", "stash",
+}  # fmt: skip
+# Assignments that change where a later cd goes: `~`, CDPATH and zsh's cdpath.
+CD_ENV = {"HOME", "CDPATH", "cdpath", "PWD", "OLDPWD"}
+# zsh: `name[key]=value`, for example `functions[cd]=true`.
+SUBSCRIPT_ASSIGNMENT = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*\[[^]]*\]\+?=")
 
 # Secret-leak rules (issue #15).
 SECRET_KINDS = {"secret", "secrets"}
@@ -253,7 +274,7 @@ def substitution_end(command, start):
     block("an executable substitution cannot be inspected.")
 
 
-def check_substitutions(command, ctx, depth, dirs=None, track=True):
+def check_substitutions(command, ctx, depth, dirs=None, track=True, tainted=False):
     """Inspect executable substitutions without interpreting single-quoted text."""
     quote, i = None, 0
     while i < len(command):
@@ -268,11 +289,11 @@ def check_substitutions(command, ctx, depth, dirs=None, track=True):
         elif quote != "'":
             if command.startswith("$(", i):
                 end = substitution_end(command, i + 2)
-                check_line(command[i + 2 : end], ctx, depth + 1, dirs, track)
+                check_line(command[i + 2 : end], ctx, depth + 1, dirs, track, tainted)
                 i = end
             elif ch == "`":
                 end = backtick_end(command, i + 1)
-                check_line(command[i + 1 : end], ctx, depth + 1, dirs, track)
+                check_line(command[i + 1 : end], ctx, depth + 1, dirs, track, tainted)
                 i = end
         i += 1
 
@@ -348,6 +369,35 @@ def unwrap_command(command):
     return c
 
 
+def assigns_cd_env(c):
+    """True when a command's leading assignments may change where a later cd goes:
+    an assignment-only command, a subscript assignment, or HOME/CDPATH/PWD."""
+    n = 0
+    while n < len(c) and (
+        ENV_ASSIGNMENT.match(c[n]) or SUBSCRIPT_ASSIGNMENT.match(c[n])
+    ):
+        if SUBSCRIPT_ASSIGNMENT.match(c[n]) or c[n].split("=")[0].rstrip("+") in CD_ENV:
+            return True
+        n += 1
+    return n > 0 and n == len(c)
+
+
+def taints_cd(c):
+    """True when command c may make a later cd in the line go somewhere else."""
+    prog = os.path.basename(c[0])
+    if prog in SHELL_REDEFINERS or prog not in SAFE_BEFORE_CD or "/" in c[0]:
+        return True
+    if not getattr(c, "in_shell", True):
+        return True
+    if prog in ("command", "time", "builtin"):
+        return len(c) > 1 and taints_cd(Cmd(c[1:]))
+    if prog == "git":
+        return git_subcommand(c[1:]) not in SAFE_GIT_BEFORE_CD or any(
+            a == "-c" or a.startswith("--config-env") for a in c[1:]
+        )
+    return False
+
+
 def split_commands(command):
     """Split a shell line into simple commands and the operators between them.
 
@@ -361,6 +411,8 @@ def split_commands(command):
         while c and c[0] in RESERVED_WORDS:
             items.append(KEYWORD)
             c = c[1:]
+        if assigns_cd_env(c):
+            items.append(KEYWORD)  # later cds may go elsewhere (issue #88)
         unwrapped = unwrap_command(c)
         if unwrapped:
             items.append(unwrapped)
@@ -793,6 +845,9 @@ def resolve_dir(base, path, physical=False):
     if base is UNKNOWN or any(ch in path for ch in "$`*?[{"):
         return UNKNOWN
     if path.startswith("~"):
+        # Only `~` and `~/...`: `~name` may be a zsh named directory (hash -d).
+        if path != "~" and not path.startswith("~/"):
+            return UNKNOWN
         path = os.path.expanduser(path)
         if path.startswith("~"):
             return UNKNOWN
@@ -1027,11 +1082,13 @@ class Flow:
         self.op = None
 
 
-def check_line(command, ctx, depth=0, dirs=None, track=True):
+def check_line(command, ctx, depth=0, dirs=None, track=True, tainted=False):
     """Check a command line; return the (success, failure) directory sets after it.
 
     With track=False (message text, which is data), no command in the line moves
-    the directory, so a bare push in it is checked where the line started.
+    the directory, so a bare push in it is checked where the line started. With
+    tainted=True (an earlier command in an outer line may have redefined cd or
+    repointed a directory), every cd in this line is unresolvable.
     """
     if depth > MAX_DEPTH:
         block("the command nests shells too deeply to check.")
@@ -1041,11 +1098,13 @@ def check_line(command, ctx, depth=0, dirs=None, track=True):
     commands = [c for c in items if isinstance(c, list)]
     # A substitution runs somewhere in the line: after a cd, it may run elsewhere.
     movers = DIR_CHANGERS | SOURCERS | {"eval", "builtin"}
+    sub_taint = tainted or any(taints_cd(c) for c in commands) or KEYWORD in items
     if any(os.path.basename(c[0]) in movers for c in commands):
-        check_substitutions(command, ctx, depth, set(dirs) | {UNKNOWN}, track)
+        sub_dirs = set(dirs) | {UNKNOWN}
     else:
-        check_substitutions(command, ctx, depth, dirs, track)
-    flow, stack, compound = Flow(dirs), [], False
+        sub_dirs = dirs
+    check_substitutions(command, ctx, depth, sub_dirs, track, sub_taint)
+    flow, stack, compound = Flow(dirs), [], tainted
     for n, item in enumerate(items):
         if isinstance(item, list):
             after = next((i for i in items[n + 1 :] if isinstance(i, str)), None)
@@ -1053,7 +1112,7 @@ def check_line(command, ctx, depth=0, dirs=None, track=True):
             d = flow.start()
             effect = check_simple(item, ctx, depth, d, piped, compound, track)
             flow.finish(*effect)
-            if os.path.basename(item[0]) in SHELL_REDEFINERS:
+            if taints_cd(item):
                 compound = True
         elif item == KEYWORD:
             compound = True
@@ -1133,7 +1192,7 @@ def check_simple(c, ctx, depth, dirs=None, piped=False, compound=False, track=Tr
         check_age(args)
     effect = d, d
     if script is not None:
-        inner = check_line(script, ctx, depth + 1, d, track)
+        inner = check_line(script, ctx, depth + 1, d, track, compound)
         if prog == "eval" and in_shell:  # eval runs in this shell; its cd lasts
             effect = inner
             if piped or compound:
