@@ -8,7 +8,12 @@ It blocks these destructive commands (exit 2, with the reason on stderr):
   - minikube delete, unless the profile (-p, -p=, --profile, --profile=) is `spike`;
     --all and --purge are always blocked, because they reach beyond one profile
   - git push to main (origin main, HEAD:main, refs/heads/main, --mirror, or a bare push
-    while on main)
+    while on main). A bare push is checked in the directory it runs in (issue #88):
+    the hook input's cwd, then each preceding cd, chdir or pushd in the same line,
+    then each `git -C <path>` in order. When that directory cannot be resolved (cd -,
+    cd with no argument, popd, a variable, a substitution, a missing path, a cd inside
+    a shell keyword such as if or while, source, --git-dir or --work-tree), a bare
+    push is blocked: name the remote and branch instead
   - rm with both -r and -f on a path outside the repo, or on the repo root itself
 
 It also blocks commands that would print credentials into the transcript (issue #15,
@@ -111,6 +116,22 @@ HELM_NAMESPACE = re.compile(r"lh-[a-z]+")
 MINIKUBE_DELETABLE_PROFILES = {"spike"}
 SHELLS = {"sh", "bash", "zsh", "dash", "ksh"}
 MAX_DEPTH = 5
+
+# Effective directory of a bare git push (issue #88).
+UNKNOWN = None  # a directory the guard cannot resolve
+DIR_CHANGERS = {"cd", "chdir", "pushd", "popd"}
+SOURCERS = {"source", "."}
+# Shell reserved words. One at the start of a command is skipped, so the command
+# after it is checked; it also makes any later cd unresolvable, since the guard
+# does not follow if/while/for control flow.
+RESERVED_WORDS = {
+    "!", "{", "}", "if", "then", "else", "elif", "fi", "do", "done", "while",
+    "until", "for", "select", "case", "esac", "function", "coproc",
+}  # fmt: skip
+KEYWORD = "<keyword>"  # pseudo-operator: a reserved word started a command
+OPERATORS = re.compile(r"&&|\|\||;;&|;;|;&|\|&|[;&|\n()]")
+PIPES = {"|", "|&"}
+CD_FLAGS = re.compile(r"-[LPeqs@]+")
 
 # Secret-leak rules (issue #15).
 SECRET_KINDS = {"secret", "secrets"}
@@ -225,7 +246,7 @@ def substitution_end(command, start):
     block("an executable substitution cannot be inspected.")
 
 
-def check_substitutions(command, ctx, depth):
+def check_substitutions(command, ctx, depth, dirs=None):
     """Inspect executable substitutions without interpreting single-quoted text."""
     quote, i = None, 0
     while i < len(command):
@@ -240,18 +261,33 @@ def check_substitutions(command, ctx, depth):
         elif quote != "'":
             if command.startswith("$(", i):
                 end = substitution_end(command, i + 2)
-                check_line(command[i + 2 : end], ctx, depth + 1)
+                check_line(command[i + 2 : end], ctx, depth + 1, dirs)
                 i = end
             elif ch == "`":
                 end = backtick_end(command, i + 1)
-                check_line(command[i + 1 : end], ctx, depth + 1)
+                check_line(command[i + 1 : end], ctx, depth + 1, dirs)
                 i = end
         i += 1
 
 
+def env_chdir(flag, nxt):
+    """Return the directory an `env -C`/`--chdir` option names, or None."""
+    if flag in ("-C", "--chdir"):
+        return nxt
+    if flag.startswith("--chdir="):
+        return flag.split("=", 1)[1]
+    if flag.startswith("-C"):
+        return flag[2:]
+    return None
+
+
 def unwrap_command(command):
-    """Skip assignments and supported wrapper options before finding the executable."""
-    c = command
+    """Skip assignments and supported wrapper options before finding the executable.
+
+    `env -C <dir> git ...` runs git in <dir>, so it is returned as
+    `git -C <dir> ...` (issue #88).
+    """
+    c, chdirs = command, []
     while c:
         if ENV_ASSIGNMENT.match(c[0]):
             c = c[1:]
@@ -266,6 +302,10 @@ def unwrap_command(command):
             if flag == "--":
                 i += 1
                 break
+            if wrapper == "env":
+                chdir = env_chdir(flag, c[i + 1] if i + 1 < len(c) else None)
+                if chdir is not None:
+                    chdirs.append(chdir)
             if flag in switches:
                 i += 1
             elif flag in values:
@@ -280,23 +320,38 @@ def unwrap_command(command):
             block(f"missing value for a {wrapper} option.")
         check_secret_paths(wrapper, c[1:i])
         c = c[i:]
+    if chdirs and c and os.path.basename(c[0]) == "git":
+        c = c[:1] + [w for d in chdirs for w in ("-C", d)] + c[1:]
     return c
 
 
 def split_commands(command):
-    """Split a shell line into simple commands, given as token lists."""
-    cmds, cur = [], []
+    """Split a shell line into simple commands and the operators between them.
+
+    A simple command is a token list; an operator is a string (&&, ||, ;, |, &,
+    newline, a parenthesis, ...). A shell reserved word at the start of a command is
+    dropped and recorded as the pseudo-operator KEYWORD.
+    """
+    items, cur = [], []
+
+    def flush(c):
+        while c and c[0] in RESERVED_WORDS:
+            items.append(KEYWORD)
+            c = c[1:]
+        unwrapped = unwrap_command(c)
+        if unwrapped:
+            items.append(unwrapped)
+
     for tok in tokenize(command):
         # An empty quoted word ('') is a word, not a separator.
         if tok and set(tok) <= set(SEPARATORS):
-            if cur:
-                cmds.append(cur)
+            flush(cur)
             cur = []
+            items.extend(OPERATORS.findall(tok))
         else:
             cur.append(tok)
-    if cur:
-        cmds.append(cur)
-    return [unwrapped for c in cmds if (unwrapped := unwrap_command(c))]
+    flush(cur)
+    return items
 
 
 def flag_values(args, *names):
@@ -517,7 +572,7 @@ def command_texts(arg):
     return texts
 
 
-def check_message_args(prog, args, ctx, depth):
+def check_message_args(prog, args, ctx, depth, dirs=None):
     """Apply the message data rule (issue #52) to git and gh arguments.
 
     In `git commit` and `gh issue|pr create|comment|edit`, a single-line argument is
@@ -532,7 +587,7 @@ def check_message_args(prog, args, ctx, depth):
         return
     for arg in inspected:
         for text in command_texts(arg):
-            check_line(text, ctx, depth + 1)
+            check_line(text, ctx, depth + 1, dirs)
 
 
 def expand_home(path):
@@ -688,9 +743,104 @@ def current_branch(cwd):
     ).stdout.strip()
 
 
-def check_git(args, cwd):
+def drop_redirections(args):
+    """Drop redirections (`>`, `2>`, `>&` and their targets) from a word list."""
+    out, skip = [], False
+    for a in args:
+        if skip:
+            skip = False
+        elif re.fullmatch(r"[<>&]+", a):
+            if out and out[-1].isdigit():
+                out.pop()
+            skip = True
+        else:
+            out.append(a)
+    return out
+
+
+def resolve_dir(base, path, physical=False):
+    """Return the directory `path` names, relative to `base`, or UNKNOWN.
+
+    UNKNOWN when base is UNKNOWN, the path holds an expansion the guard does not
+    perform (variable, substitution, glob, brace), or no such directory exists.
+    """
+    if base is UNKNOWN or any(ch in path for ch in "$`*?[{"):
+        return UNKNOWN
+    if path.startswith("~"):
+        path = os.path.expanduser(path)
+        if path.startswith("~"):
+            return UNKNOWN
+    full = os.path.join(base, path)
+    full = os.path.realpath(full) if physical else os.path.normpath(full)
+    return full if os.path.isdir(full) else UNKNOWN
+
+
+def cd_target(prog, args, base):
+    """Return the directory a cd, chdir or pushd moves to from `base`, or UNKNOWN.
+
+    Fails closed: popd, cd with no argument (home), cd - and dir-stack entries
+    (+N, -N), any unsupported option such as pushd -n, more than one argument, and a
+    relative path that does not start with . or .. (CDPATH may apply) all give
+    UNKNOWN.
+    """
+    if prog == "popd":
+        return UNKNOWN
+    words, physical, options = [], False, True
+    for a in drop_redirections(args):
+        if options and a == "--":
+            options = False
+        elif options and a.startswith("-") and a != "-":
+            if not CD_FLAGS.fullmatch(a):
+                return UNKNOWN
+            physical = physical or "P" in a
+        else:
+            words.append(a)
+    if len(words) != 1:
+        return UNKNOWN
+    path = words[0]
+    if path in ("", "-") or path[0] in "+=":
+        return UNKNOWN
+    first = path.split("/")[0]
+    if not (path.startswith(("/", "~")) or first in (".", "..")):
+        return UNKNOWN
+    return resolve_dir(base, path, physical)
+
+
+def git_push_dirs(args, dirs):
+    """Return the directories a git command runs in: each of `dirs` with every
+    `-C <path>` before the subcommand applied in order, each relative to the last.
+
+    --git-dir and --work-tree make the repository unresolvable, so they give UNKNOWN.
+    """
+    i = first_positional(args, GIT_GLOBAL_VALUE_FLAGS)[0]
+    options = args if i is None else args[:i]
+    if flag_values(options, "--git-dir", "--work-tree"):
+        return {UNKNOWN}
+    out = set()
+    for d in dirs:
+        j = 0
+        while j < len(options):
+            a = options[j]
+            if a == "-C":
+                path = options[j + 1] if j + 1 < len(options) else None
+                if path is None:
+                    d = UNKNOWN
+                elif path:  # git treats `-C ""` as the current directory
+                    d = resolve_dir(d, path)
+                j += 2
+            elif a in GIT_GLOBAL_VALUE_FLAGS:
+                j += 2
+            else:
+                j += 1
+        out.add(d)
+    return out
+
+
+def check_git(args, dirs):
     if "push" not in args:
         return
+    if isinstance(dirs, str):
+        dirs = {dirs}
     rest = args[args.index("push") + 1 :]
     if "--mirror" in rest or "--all" in rest:
         block("`git push --mirror/--all` is not allowed.")
@@ -702,11 +852,21 @@ def check_git(args, cwd):
             block(
                 "Pushing to main is not allowed. Push a feature branch and open a PR."
             )
-    if not refspecs and current_branch(cwd) in {"main", "master"}:
+    if refspecs:
+        return
+    resolved = git_push_dirs(args, dirs)
+    if UNKNOWN in resolved:
         block(
-            "A bare `git push` while on main is not allowed. "
-            "Push a feature branch and open a PR."
+            "A bare `git push` runs in a directory the guard cannot resolve (cd -, "
+            "cd with no argument, popd, a variable, a missing path, or a cd under "
+            "if/while). Name the remote and branch: `git push origin <branch>`."
         )
+    for d in sorted(resolved):
+        if current_branch(d) in {"main", "master"}:
+            block(
+                "A bare `git push` while on main is not allowed. "
+                "Push a feature branch and open a PR."
+            )
 
 
 def check_rm(args, cwd, repo):
@@ -790,15 +950,118 @@ class Context:
         return self._repo
 
 
-def check_line(command, ctx, depth=0):
+def flow_input(op, s, f):
+    """The directories a unit starts in, after operator `op` on list state (s, f):
+    s holds the directories if the list so far succeeded, f if it failed."""
+    if op == "&&":
+        return s
+    if op == "||":
+        return f
+    return s | f
+
+
+def flow_combine(op, s, f, us, uf):
+    """The list state after a unit with result (us, uf) joined by `op`."""
+    if op == "&&":
+        return us, f | uf
+    if op == "||":
+        return s | us, uf
+    return us, uf
+
+
+class Flow:
+    """Track the possible effective directories through one command list (#88).
+
+    A unit is a simple command or a subshell; a pipeline's units all start in the
+    directory the pipeline starts in, and their results are merged, which over-
+    approximates the shell. Over-approximating only blocks more, never less.
+    """
+
+    def __init__(self, dirs):
+        self.s, self.f = frozenset(dirs), frozenset()
+        self.op = ";"
+        self.pipe = None  # (op, s, f, us, uf) of the pipeline being built
+
+    def start(self):
+        if self.op in PIPES and self.pipe:
+            op, s, f = self.pipe[:3]
+        else:
+            op, s, f = self.op, self.s, self.f
+            self.pipe = None
+        return flow_input(op, s, f)
+
+    def finish(self, us, uf):
+        if self.op in PIPES and self.pipe:
+            op, s, f, ps, pf = self.pipe
+            us, uf = ps | us, pf | uf
+        else:
+            op, s, f = self.op, self.s, self.f
+        self.pipe = (op, s, f, us, uf)
+        self.s, self.f = flow_combine(op, s, f, us, uf)
+        self.op = None
+
+
+def check_line(command, ctx, depth=0, dirs=None):
+    """Check a command line; return the (success, failure) directory sets after it."""
     if depth > MAX_DEPTH:
         block("the command nests shells too deeply to check.")
-    check_substitutions(command, ctx, depth)
-    for c in split_commands(command):
-        check_simple(c, ctx, depth)
+    if dirs is None:
+        dirs = {ctx.cwd}
+    items = split_commands(command)
+    commands = [c for c in items if isinstance(c, list)]
+    # A substitution runs somewhere in the line: after a cd, it may run elsewhere.
+    movers = DIR_CHANGERS | SOURCERS | {"eval", "builtin"}
+    if any(os.path.basename(c[0]) in movers for c in commands):
+        check_substitutions(command, ctx, depth, set(dirs) | {UNKNOWN})
+    else:
+        check_substitutions(command, ctx, depth, dirs)
+    flow, stack, compound = Flow(dirs), [], False
+    for n, item in enumerate(items):
+        if isinstance(item, list):
+            after = next((i for i in items[n + 1 :] if isinstance(i, str)), None)
+            piped = flow.op in PIPES or after in PIPES or after == "&"
+            d = flow.start()
+            flow.finish(*check_simple(item, ctx, depth, d, piped, compound))
+        elif item == KEYWORD:
+            compound = True
+        elif item == "(":
+            d = flow.start()
+            stack.append((flow, d))
+            flow = Flow(d)
+        elif item == ")":
+            if not stack:  # a case pattern such as `a)`
+                compound = True
+                continue
+            flow, d = stack.pop()
+            flow.finish(d, d)  # a subshell's cd does not outlast it
+        else:
+            flow.op = item
+    s, f = flow.s, flow.f
+    for outer, _ in stack:  # an unclosed parenthesis: keep every directory seen
+        s, f = s | outer.s, f | outer.f
+    return s, f
 
 
-def check_simple(c, ctx, depth):
+def dir_effect(prog, args, d, piped, compound):
+    """Return the (success, failure) directories after a cd-like command run in d."""
+    if prog in SOURCERS:
+        return d | {UNKNOWN}, d | {UNKNOWN}
+    targets = frozenset(cd_target(prog, args, base) for base in d)
+    if compound:
+        both = d | targets | {UNKNOWN}
+        return both, both
+    if piped:  # a pipeline or background job may run it in a subshell
+        return d | targets, d | targets
+    # A cd into an existing directory the guard may enter is taken to succeed, so
+    # `cd <dir>; git push` checks only <dir>. Otherwise it may fail and stay in d.
+    if all(t is not UNKNOWN and os.access(t, os.X_OK) for t in targets):
+        return targets, frozenset()
+    return targets, d
+
+
+def check_simple(c, ctx, depth, dirs=None, piped=False, compound=False):
+    """Check one simple command run in `dirs`; return its (success, failure) dirs."""
+    d = frozenset({ctx.cwd} if dirs is None else dirs)
     prog = os.path.basename(c[0])
     args = c[1:]
     # A nested script (sh -c, eval) is checked as a command line of its own below,
@@ -820,18 +1083,31 @@ def check_simple(c, ctx, depth):
     elif prog == "minikube":
         check_minikube(args)
     elif prog == "git":
-        check_git(args, ctx.cwd)
-        check_message_args(prog, args, ctx, depth)
+        check_git(args, d)
+        check_message_args(prog, args, ctx, depth, d)
     elif prog == "gh":
-        check_message_args(prog, args, ctx, depth)
+        check_message_args(prog, args, ctx, depth, d)
     elif prog == "rm":
         check_rm(args, ctx.cwd, ctx.repo())
     elif prog == "sops":
         check_sops(args)
     elif prog == "age":
         check_age(args)
+    effect = d, d
     if script is not None:
-        check_line(script, ctx, depth + 1)
+        inner = check_line(script, ctx, depth + 1, d)
+        if prog == "eval":  # eval runs in this shell, so its cd lasts
+            effect = inner
+            if piped or compound:
+                both = inner[0] | inner[1] | d
+                if compound:
+                    both = both | {UNKNOWN}
+                effect = both, both
+    if prog == "builtin" and args:
+        prog, args = args[0], args[1:]
+    if prog in DIR_CHANGERS | SOURCERS:
+        effect = dir_effect(prog, args, d, piped, compound)
+    return effect
 
 
 def main():

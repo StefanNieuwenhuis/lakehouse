@@ -1,0 +1,282 @@
+"""Tests for the bare `git push` effective-directory check (issue #88).
+
+The guard blocks a bare `git push` while on main. It must look at the directory
+the push runs in: the hook input's cwd, moved by a preceding cd or pushd in the
+same line and by every `git -C <path>`. Directories it cannot resolve block.
+
+Each test uses temporary git repositories, never the real checkouts: `main`, a
+repository on branch main, and `wt`, a worktree of it on a feature branch, both
+under one parent directory. Stdlib unittest only, Python 3.9+.
+"""
+
+import os
+import subprocess
+import tempfile
+import unittest
+
+from hooktest import load_hook, run_hook
+
+HOOK = "block_destructive.py"
+ALLOW, BLOCK = 0, 2
+
+
+def git(*args, cwd):
+    subprocess.run(
+        ["git", "-c", "user.name=t", "-c", "user.email=t@example.invalid", *args],
+        cwd=cwd,
+        check=True,
+        capture_output=True,
+        timeout=30,
+    )
+
+
+class RepoTestCase(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls._tmp = tempfile.TemporaryDirectory()
+        cls.parent = os.path.realpath(cls._tmp.name)
+        cls.main = os.path.join(cls.parent, "main")
+        cls.wt = os.path.join(cls.parent, "wt")
+        os.mkdir(cls.main)
+        git("init", "-q", cwd=cls.main)
+        git("checkout", "-q", "-b", "main", cwd=cls.main)
+        git("commit", "-q", "--allow-empty", "-m", "init", cwd=cls.main)
+        git("worktree", "add", "-q", "-b", "feat/88-x", cls.wt, cwd=cls.main)
+        os.mkdir(os.path.join(cls.main, "sub"))
+
+    @classmethod
+    def tearDownClass(cls):
+        cls._tmp.cleanup()
+
+    def assertExit(self, command, cwd, expected):
+        proc = run_hook(
+            HOOK,
+            {"tool_name": "Bash", "tool_input": {"command": command}, "cwd": cwd},
+        )
+        self.assertEqual(
+            proc.returncode,
+            expected,
+            f"command {command!r} in {cwd}: expected exit {expected}, got "
+            f"{proc.returncode}; stderr: {proc.stderr.strip()}",
+        )
+        return proc
+
+    def assertAllowedIn(self, cwd, command):
+        return self.assertExit(command, cwd, ALLOW)
+
+    def assertBlockedIn(self, cwd, command):
+        return self.assertExit(command, cwd, BLOCK)
+
+
+class ReproducerTest(RepoTestCase):
+    """AC: the three reproducers from issue #88."""
+
+    def test_case1_cd_to_feature_worktree_then_push_is_allowed(self):
+        self.assertAllowedIn(self.main, f"cd {self.wt} && git push")
+
+    def test_case2_git_C_main_checkout_push_is_blocked(self):
+        proc = self.assertBlockedIn(self.wt, f"git -C {self.main} push")
+        self.assertIn("while on main", proc.stderr)
+
+    def test_case3_cd_to_main_checkout_then_push_is_blocked(self):
+        proc = self.assertBlockedIn(self.wt, f"cd {self.main} && git push")
+        self.assertIn("while on main", proc.stderr)
+
+
+class EffectiveDirTest(RepoTestCase):
+    """AC: git -C (in order, each relative to the last) and a preceding cd or
+    pushd set the directory the bare push check uses."""
+
+    def test_baseline_cwd_still_decides_without_cd(self):
+        self.assertAllowedIn(self.wt, "git push")
+        self.assertAllowedIn(self.wt, "git push -u origin")
+        self.assertBlockedIn(self.main, "git push")
+
+    def test_git_C_applied_in_order_relative_to_the_last(self):
+        self.assertBlockedIn(self.wt, f"git -C {self.parent} -C main push")
+        self.assertAllowedIn(self.main, f"git -C {self.parent} -C wt push")
+        self.assertBlockedIn(self.wt, "git -C .. -C main push")
+        self.assertAllowedIn(self.main, "git -C .. -C wt push")
+        self.assertBlockedIn(self.wt, f"git -C {self.main} -C sub push")
+
+    def test_git_C_empty_path_keeps_the_directory(self):
+        self.assertAllowedIn(self.wt, "git -C '' push")
+        self.assertBlockedIn(self.main, "git -C '' push")
+
+    def test_env_chdir_sets_the_directory(self):
+        for form in ("env -C {d}", "env --chdir {d}", "env --chdir={d}", "env -C{d}"):
+            with self.subTest(form=form):
+                self.assertBlockedIn(self.wt, form.format(d=self.main) + " git push")
+                self.assertAllowedIn(self.main, form.format(d=self.wt) + " git push")
+        self.assertBlockedIn(self.wt, f"env -C {self.parent} git -C main push")
+        self.assertBlockedIn(self.wt, f"env -C {self.parent} env -C main git push")
+
+    def test_git_C_is_relative_to_a_preceding_cd(self):
+        self.assertBlockedIn(self.wt, f"cd {self.parent} && git -C main push")
+        self.assertAllowedIn(self.main, f"cd {self.parent} && git -C wt push")
+
+    def test_cd_forms(self):
+        for cmd in (
+            "cd {d} && git push",
+            "cd {d}; git push",
+            "cd {d}\ngit push",
+            "cd -- {d} && git push",
+            "cd -P {d} && git push",
+            "cd {d} 2>/dev/null && git push",
+            "builtin cd {d} && git push",
+            "command cd {d} && git push",
+            "pushd {d} && git push",
+            "pushd {d} >/dev/null && git push",
+            "chdir {d} && git push",
+            "cd {d} && git status && git push",
+            "eval cd {d} && git push",
+            "(cd {d} && git push)",
+            "sh -c 'cd {d} && git push'",
+        ):
+            with self.subTest(cmd=cmd):
+                self.assertAllowedIn(self.main, cmd.format(d=self.wt))
+                self.assertBlockedIn(self.wt, cmd.format(d=self.main))
+
+    def test_relative_cd(self):
+        self.assertAllowedIn(self.main, "cd ../wt && git push")
+        self.assertBlockedIn(self.wt, "cd ../main && git push")
+        self.assertBlockedIn(self.wt, "cd ../main/sub/.. && git push")
+
+    def test_last_cd_wins(self):
+        self.assertAllowedIn(self.wt, f"cd {self.main} && cd {self.wt} && git push")
+        self.assertBlockedIn(self.main, f"cd {self.wt} && cd {self.main} && git push")
+
+    def test_push_runs_where_a_failed_cd_leaves_it(self):
+        # `||` runs the push only when cd failed, so in the old directory.
+        missing = os.path.join(self.parent, "missing")
+        self.assertAllowedIn(self.wt, f"cd {missing} || git push")
+        self.assertBlockedIn(self.main, f"cd {missing} || git push")
+        # A cd into an existing directory is taken to succeed: no push runs.
+        self.assertAllowedIn(self.main, f"cd {self.wt} || git push")
+        # `&&` after the cd: a failing `false` runs the `;` push in wt, still.
+        self.assertAllowedIn(self.main, f"cd {self.wt} && false; git push")
+        self.assertBlockedIn(self.wt, f"cd {self.main} && false; git push")
+
+    def test_subshell_cd_does_not_outlast_the_subshell(self):
+        self.assertBlockedIn(self.main, f"(cd {self.wt}) && git push")
+        self.assertBlockedIn(self.main, f"sh -c 'cd {self.wt}' && git push")
+        self.assertBlockedIn(self.main, f"cd {self.wt} | true; git push")
+
+    def test_substitution_after_a_cd_is_checked_closed(self):
+        self.assertBlockedIn(self.wt, f"cd {self.main} && echo $(git push)")
+        self.assertBlockedIn(self.wt, f"cd {self.wt} && echo $(git push)")
+        self.assertAllowedIn(self.wt, "echo $(git push)")
+
+
+class FailClosedTest(RepoTestCase):
+    """AC: a directory the guard cannot resolve blocks a following bare push."""
+
+    def test_unresolvable_directory_blocks(self):
+        missing = os.path.join(self.parent, "missing")
+        for cmd in (
+            "cd - && git push",
+            "cd && git push",
+            "cd; git push",
+            "popd && git push",
+            "pushd && git push",
+            "pushd -n {wt} && git push",
+            "pushd +1 && git push",
+            "cd $HOME && git push",
+            "cd ${{WT}} && git push",
+            'cd "$(git rev-parse --show-toplevel)" && git push',
+            "cd `pwd` && git push",
+            "cd {missing} && git push",
+            "cd {wt}/* && git push",
+            "cd a b && git push",
+            "cd wt-relative-without-dot && git push",
+            "git -C $WT push",
+            "git -C {missing} push",
+            "git -C push",
+            "git --git-dir={main}/.git push",
+            "git --work-tree {main} push",
+            "source ./env.sh && git push",
+            ". ./env.sh; git push",
+            "if true; then cd {wt}; fi; git push",
+            "for d in x; do cd {wt}; done; git push",
+            "{{ cd {wt}; }} && git push",
+            "! cd {wt} || git push",
+        ):
+            with self.subTest(cmd=cmd):
+                command = cmd.format(wt=self.wt, main=self.main, missing=missing)
+                proc = self.assertBlockedIn(self.wt, command)
+                self.assertIn("Blocked", proc.stderr)
+
+    def test_explicit_refspec_after_unresolvable_cd_is_allowed(self):
+        # Fail closed applies to the bare push only: naming the branch is the way out.
+        self.assertAllowedIn(self.wt, "cd - && git push origin feat/88-x")
+        self.assertAllowedIn(self.wt, "popd && git push -u origin feat/88-x")
+
+    def test_keyword_without_cd_keeps_the_directory(self):
+        self.assertAllowedIn(self.wt, "if true; then git push; fi")
+        self.assertBlockedIn(self.main, "if true; then git push; fi")
+        self.assertBlockedIn(self.main, "{ git push; }")
+
+
+class RefspecUnchangedTest(RepoTestCase):
+    """AC: explicit refspec-to-main blocking is unchanged, wherever the push runs."""
+
+    def test_refspec_to_main_blocked_from_a_feature_worktree(self):
+        for push in (
+            "git push origin main",
+            "git push origin HEAD:main",
+            "git push origin +HEAD:refs/heads/main",
+            "git push origin master",
+            "git push --mirror",
+            "git push --all",
+        ):
+            for prefix in ("", f"cd {self.wt} && ", f"git -C {self.wt} x; "):
+                with self.subTest(cmd=prefix + push):
+                    self.assertBlockedIn(self.wt, prefix + push)
+
+    def test_feature_refspec_allowed_from_main(self):
+        self.assertAllowedIn(self.main, "git push origin feat/88-x")
+        self.assertAllowedIn(self.main, "git push -u origin HEAD:feat/88-x")
+
+
+class ResolverUnitTest(unittest.TestCase):
+    """Unit tests of the resolver functions, without running the hook."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.mod = load_hook(HOOK)
+        cls._tmp = tempfile.TemporaryDirectory()
+        cls.root = os.path.realpath(cls._tmp.name)
+        os.makedirs(os.path.join(cls.root, "a", "b"))
+
+    @classmethod
+    def tearDownClass(cls):
+        cls._tmp.cleanup()
+
+    def test_cd_target(self):
+        cd, root, unknown = self.mod.cd_target, self.root, self.mod.UNKNOWN
+        a = os.path.join(root, "a")
+        self.assertEqual(cd("cd", [a], "/"), a)
+        self.assertEqual(cd("cd", ["./a/b/.."], root), a)
+        self.assertEqual(cd("cd", ["-L", "--", "a/b/.."], root), unknown)
+        self.assertEqual(cd("pushd", ["../a"], a), a)
+        for args in ([], ["-"], ["+1"], ["-n", a], ["$X"], [a, a], ["a"], ["nope/"]):
+            with self.subTest(args=args):
+                self.assertIs(cd("cd", args, root), unknown)
+        self.assertIs(cd("popd", [], root), unknown)
+        self.assertIs(cd("cd", [a], unknown), unknown)
+
+    def test_git_push_dirs(self):
+        dirs, root, unknown = self.mod.git_push_dirs, self.root, self.mod.UNKNOWN
+        a, b = os.path.join(root, "a"), os.path.join(root, "a", "b")
+        self.assertEqual(dirs(["push"], {root}), {root})
+        self.assertEqual(dirs(["-C", "a", "-C", "b", "push"], {root}), {b})
+        self.assertEqual(dirs(["-c", "x=y", "-C", "a", "push"], {root}), {a})
+        self.assertEqual(dirs(["-C", "", "push"], {a}), {a})
+        self.assertEqual(dirs(["-C", "a", "push"], {root, a}), {a, unknown})
+        self.assertEqual(dirs(["-C", "b", "push"], {a, unknown}), {b, unknown})
+        self.assertEqual(dirs(["-C", "nope", "push"], {root}), {unknown})
+        self.assertEqual(dirs(["--git-dir=x", "push"], {root}), {unknown})
+
+
+if __name__ == "__main__":
+    unittest.main()
