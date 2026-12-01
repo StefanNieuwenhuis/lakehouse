@@ -280,6 +280,8 @@ class EmptyQuotedWordTest(GuardTestCase):
     """Issue #112: an empty quoted word is a word, not a command separator."""
 
     def test_ac1_rm_rf_empty_word_root_blocked(self):
+        # Found while fixing #88: '' was read as a separator, so `rm -rf '' /`
+        # was checked as `rm -rf` and `/`, and allowed.
         self.assertBlocked("rm -rf '' /")
         self.assertBlocked('rm -rf "" /')
         self.assertBlockedEverywhere("rm -rf '' /")
@@ -312,12 +314,6 @@ class EmptyQuotedWordTest(GuardTestCase):
 
 class ExistingRulesTest(GuardTestCase):
     """Regression: the rules that predate issue #13 still hold."""
-
-    def test_empty_quoted_word_is_not_a_separator(self):
-        # Found while fixing #88: '' was read as a separator, so `rm -rf '' /`
-        # was checked as `rm -rf` and `/`, and allowed.
-        self.assertBlocked("rm -rf '' /")
-        self.assertBlocked('rm -rf "" /')
 
     def test_kubectl_delete_namespace_blocked(self):
         self.assertBlocked("kubectl delete ns lh-storage")
