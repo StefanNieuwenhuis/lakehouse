@@ -1,0 +1,14 @@
+---
+# In-repo chart for the Phase 1 NetworkPolicies (issue #17, ADR-0006, matrix
+# in docs/architecture.md). Owner: platform-engineer. Installed by
+# `make deploy` as release network-policies in namespace lh-ops, after every
+# other DEPLOY_RELEASES entry and before `make bootstrap`. The policies
+# themselves are placed in lh-storage, lh-catalog and lh-ops (each object
+# names its namespace). Core networking.k8s.io/v1 NetworkPolicy only, no
+# Calico CRDs.
+apiVersion: v2
+name: network-policies
+description: Default-deny plus explicit allows for lh-storage, lh-catalog and lh-ops (Phase 1 matrix).
+type: application
+version: 0.1.0
+appVersion: "0.1.0"

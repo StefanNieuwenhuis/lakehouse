@@ -1,0 +1,131 @@
+{{- /*
+lh-ops: the CNPG operator and the Phase 1 smoke Job.
+*/ -}}
+{{- $v := .Values }}
+{{- $ns := $v.namespaces }}
+---
+# Flow: smoke Job -> Lakekeeper REST (Iceberg REST and remote signing,
+# TCP 8181). Egress half; the ingress half is allow-lakekeeper-ingress in
+# lh-catalog.
+# Label-based allow (inherent to NetworkPolicy): any lh-ops pod labelled
+# app.kubernetes.io/name=smoke-phase1 gets it, not only the smoke Job. Only
+# someone who can create pods in lh-ops can use that (verify-netpol's
+# control pod relies on it).
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-smoke-to-lakekeeper-egress
+  namespace: {{ $ns.ops }}
+  labels:
+    {{- include "netpol.labels" . | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      {{- toYaml $v.selectors.smoke | nindent 6 }}
+  policyTypes:
+    - Egress
+  egress:
+    - to:
+        - {{- include "netpol.ns" $ns.catalog | nindent 10 }}
+          podSelector:
+            matchLabels:
+              {{- toYaml $v.selectors.lakekeeper | nindent 14 }}
+              app.kubernetes.io/component: {{ $v.selectors.lakekeeperComponents.catalog }}
+      ports:
+        {{- include "netpol.tcp" (list $v.ports.lakekeeper) | nindent 8 }}
+---
+# Flow: smoke Job -> SeaweedFS S3 (signed data traffic straight to the
+# store). Egress half; the ingress half is allow-smoke-to-s3-ingress in
+# lh-storage.
+# Label-based allow (inherent to NetworkPolicy): any lh-ops pod labelled
+# app.kubernetes.io/name=smoke-phase1 gets it, not only the smoke Job. Only
+# someone who can create pods in lh-ops can use that (verify-netpol's
+# control pod relies on it).
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-smoke-to-s3-egress
+  namespace: {{ $ns.ops }}
+  labels:
+    {{- include "netpol.labels" . | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      {{- toYaml $v.selectors.smoke | nindent 6 }}
+  policyTypes:
+    - Egress
+  egress:
+    - to:
+        - {{- include "netpol.ns" $ns.storage | nindent 10 }}
+          podSelector:
+            matchLabels:
+              {{- toYaml $v.selectors.seaweedfsS3 | nindent 14 }}
+      ports:
+        {{- include "netpol.tcp" $v.ports.seaweedfs.s3 | nindent 8 }}
+---
+# Flow: CNPG operator -> instances (status port 8000 and 5432). Egress
+# half; the ingress half is allow-cnpg-operator-to-instances-ingress in
+# lh-storage.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-cnpg-operator-to-instances-egress
+  namespace: {{ $ns.ops }}
+  labels:
+    {{- include "netpol.labels" . | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      {{- toYaml $v.selectors.cnpgOperator | nindent 6 }}
+  policyTypes:
+    - Egress
+  egress:
+    - to:
+        - {{- include "netpol.ns" $ns.storage | nindent 10 }}
+          podSelector:
+            matchLabels:
+              {{- toYaml $v.selectors.cnpgInstances | nindent 14 }}
+      ports:
+        {{- include "netpol.tcp" (list $v.ports.cnpgStatus $v.ports.postgres) | nindent 8 }}
+---
+# Flow: CNPG operator -> API server (watch and status updates).
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-cnpg-operator-to-apiserver
+  namespace: {{ $ns.ops }}
+  labels:
+    {{- include "netpol.labels" . | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      {{- toYaml $v.selectors.cnpgOperator | nindent 6 }}
+  policyTypes:
+    - Egress
+  egress:
+    {{- include "netpol.apiServerEgress" . | nindent 4 }}
+---
+# Flow: API server -> operator webhook (admission webhooks, TCP 9443). The
+# API server runs in the host network, so the source is its node address.
+# ASSUMPTION: the single-node docker-driver minikube API server sends webhook
+# calls from the node IP that EndpointSlice default/kubernetes reports.
+# Checked on profile dev: a server-side dry run of Cluster lh-storage/postgres
+# (webhook failurePolicy Fail) succeeds with this policy on.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-apiserver-to-cnpg-webhook
+  namespace: {{ $ns.ops }}
+  labels:
+    {{- include "netpol.labels" . | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      {{- toYaml $v.selectors.cnpgOperator | nindent 6 }}
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        {{- include "netpol.apiServerPeers" . | nindent 8 }}
+      ports:
+        {{- include "netpol.tcp" (list $v.ports.cnpgWebhook) | nindent 8 }}

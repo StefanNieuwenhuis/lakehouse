@@ -1,6 +1,6 @@
 # mk/deploy.mk - owner: platform-engineer (ADR-0006).
 # Targets: secrets, secrets-verify, deploy, undeploy, bootstrap, storage-check,
-#          postgres-check.
+#          postgres-check, verify-netpol.
 #
 #   deploy     take the cluster lock, run `secrets`, install every release in
 #              DEPLOY_RELEASES in order (waiting for any DEPLOY_READY
@@ -50,6 +50,12 @@
 #              runs `select 1` and prints the encoding of database lakekeeper.
 #              Prints the Pod log even when the test fails, then exits with
 #              the test's status.
+#   verify-netpol  take the cluster lock and run scripts/verify-netpol.sh
+#              (#17): short-lived probe Pods (with limits) in lh-ops and
+#              lh-catalog try TCP connects that the NetworkPolicies of
+#              charts/network-policies must block (and two controls they
+#              must allow). Prints PASS or FAIL per check and exits non-zero
+#              on any unexpected result.
 #
 # ROTATE (#66, ADR-0005 amendment "Manual S3 key rotation"): only `secrets`
 # accepts it, and only the value s3 (`make secrets ROTATE=s3`). Every other
@@ -75,6 +81,11 @@ DEPLOY_RELEASES := cnpg-operator:ops
 DEPLOY_RELEASES += seaweedfs:storage
 DEPLOY_RELEASES += postgres:storage
 DEPLOY_RELEASES += lakekeeper:catalog
+# Keep last (#17): the NetworkPolicies for lh-storage, lh-catalog and lh-ops
+# go on after every other release, so `bootstrap` (run by deploy right after
+# this loop) and the smoke gate already run with the policies on. The
+# release lives in lh-ops; its policies name their own namespaces.
+DEPLOY_RELEASES += network-policies:ops
 
 # Readiness waits for custom resources that `helm --wait` doesn't judge (it
 # returns as soon as a CNPG Cluster exists). One <release>=<kind>/<name> per
@@ -165,6 +176,7 @@ SECRETS_ENV = SOPS_VERSION="$(SOPS_VERSION)" AGE_VERSION="$(AGE_VERSION)" \
 .PHONY: secrets secrets-verify deploy undeploy bootstrap secrets-locked secrets-verify-locked deploy-locked undeploy-locked bootstrap-locked
 .PHONY: storage-check storage-check-locked
 .PHONY: postgres-check postgres-check-locked
+.PHONY: verify-netpol verify-netpol-locked
 .PHONY: no-rotate rotate-s3-only
 
 # Parse-time guard: ROTATE with any goal other than secrets fails before any
@@ -208,6 +220,14 @@ bootstrap: no-rotate check-jq
 ## postgres-check: helm test pod in lh-catalog runs `select 1` and the lakekeeper encoding check.
 postgres-check: no-rotate
 	@$(CLUSTER_LOCK) with postgres-check -- $(SUBMAKE) postgres-check-locked
+
+## verify-netpol: negative NetworkPolicy checks with short-lived probe pods (#17).
+verify-netpol: no-rotate
+	@$(CLUSTER_LOCK) with verify-netpol -- $(SUBMAKE) verify-netpol-locked
+
+verify-netpol-locked: no-rotate
+	$(REQUIRE_LOCK)
+	@KUBECTL="$(KUBECTL)" KUBE_CONTEXT="$(MINIKUBE_PROFILE)" scripts/verify-netpol.sh
 
 deploy-locked: no-rotate
 	$(REQUIRE_LOCK)

@@ -1,0 +1,47 @@
+{{- /*
+Per lh- namespace: default-deny for ingress and egress, and the DNS allow.
+NetworkPolicies are additive: every other policy in this chart opens one
+flow from the matrix in docs/architecture.md on top of this deny.
+*/ -}}
+{{- range $key, $ns := .Values.namespaces }}
+---
+# Default deny: no ingress and no egress for any pod in {{ $ns }}, except
+# what the allow policies below open.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: default-deny
+  namespace: {{ $ns }}
+  labels:
+    {{- include "netpol.labels" $ | nindent 4 }}
+spec:
+  podSelector: {}
+  policyTypes:
+    - Ingress
+    - Egress
+---
+# Flow: DNS to kube-system. Every pod in {{ $ns }} may query CoreDNS
+# (k8s-app=kube-dns) on UDP and TCP {{ $.Values.dns.port }}.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-dns-egress
+  namespace: {{ $ns }}
+  labels:
+    {{- include "netpol.labels" $ | nindent 4 }}
+spec:
+  podSelector: {}
+  policyTypes:
+    - Egress
+  egress:
+    - to:
+        - {{- include "netpol.ns" $.Values.dns.namespace | nindent 10 }}
+          podSelector:
+            matchLabels:
+              {{- toYaml $.Values.dns.podLabels | nindent 14 }}
+      ports:
+        - protocol: UDP
+          port: {{ $.Values.dns.port }}
+        - protocol: TCP
+          port: {{ $.Values.dns.port }}
+{{- end }}

@@ -1,0 +1,197 @@
+{{- /*
+lh-storage: SeaweedFS and the CNPG Postgres instances.
+Ingress here is matched by the egress policies in lh-catalog and lh-ops:
+both sides must allow a cross-namespace flow.
+*/ -}}
+{{- $v := .Values }}
+{{- $ns := $v.namespaces }}
+{{- $sw := $v.ports.seaweedfs }}
+---
+# Flow: SeaweedFS traffic within lh-storage. Every SeaweedFS pod (master,
+# volume, filer, s3, and the chart's helm test pod used by
+# `make storage-check`) may reach every other SeaweedFS pod on the master,
+# volume, filer and s3 HTTP and gRPC ports.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-seaweedfs-internal
+  namespace: {{ $ns.storage }}
+  labels:
+    {{- include "netpol.labels" . | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      {{- toYaml $v.selectors.seaweedfs | nindent 6 }}
+  policyTypes:
+    - Ingress
+    - Egress
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              {{- toYaml $v.selectors.seaweedfs | nindent 14 }}
+      ports:
+        {{- include "netpol.tcp" (concat $sw.master $sw.volume $sw.filer $sw.s3) | nindent 8 }}
+  egress:
+    - to:
+        - podSelector:
+            matchLabels:
+              {{- toYaml $v.selectors.seaweedfs | nindent 14 }}
+      ports:
+        {{- include "netpol.tcp" (concat $sw.master $sw.volume $sw.filer $sw.s3) | nindent 8 }}
+---
+# Flow: smoke Job (lh-ops) -> SeaweedFS S3. Ingress half; the egress half is
+# allow-smoke-to-s3-egress in lh-ops.
+# Label-based allow (inherent to NetworkPolicy): any lh-ops pod labelled
+# app.kubernetes.io/name=smoke-phase1 gets it, not only the smoke Job. Only
+# someone who can create pods in lh-ops can use that (verify-netpol's
+# control pod relies on it).
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-smoke-to-s3-ingress
+  namespace: {{ $ns.storage }}
+  labels:
+    {{- include "netpol.labels" . | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      {{- toYaml $v.selectors.seaweedfsS3 | nindent 6 }}
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - {{- include "netpol.ns" $ns.ops | nindent 10 }}
+          podSelector:
+            matchLabels:
+              {{- toYaml $v.selectors.smoke | nindent 14 }}
+      ports:
+        {{- include "netpol.tcp" $sw.s3 | nindent 8 }}
+---
+# Flow: Lakekeeper and the bootstrap Job (lh-catalog) -> SeaweedFS S3.
+# Ingress half; the egress half is allow-lakekeeper-bootstrap-to-s3-egress
+# in lh-catalog.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-lakekeeper-bootstrap-to-s3-ingress
+  namespace: {{ $ns.storage }}
+  labels:
+    {{- include "netpol.labels" . | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      {{- toYaml $v.selectors.seaweedfsS3 | nindent 6 }}
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - {{- include "netpol.ns" $ns.catalog | nindent 10 }}
+          podSelector:
+            matchLabels:
+              {{- toYaml $v.selectors.lakekeeper | nindent 14 }}
+              app.kubernetes.io/component: {{ $v.selectors.lakekeeperComponents.catalog }}
+        - {{- include "netpol.ns" $ns.catalog | nindent 10 }}
+          podSelector:
+            matchLabels:
+              {{- toYaml $v.selectors.bootstrap | nindent 14 }}
+      ports:
+        {{- include "netpol.tcp" $sw.s3 | nindent 8 }}
+---
+# Flow: Lakekeeper and its migration Job (lh-catalog) -> Postgres 5432.
+# Selects every pod of the lakekeeper release: the catalog Deployment (and
+# its check-db init container) and the db-migration Job. Ingress half; the
+# egress half is allow-lakekeeper-to-postgres-egress in lh-catalog.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-lakekeeper-to-postgres-ingress
+  namespace: {{ $ns.storage }}
+  labels:
+    {{- include "netpol.labels" . | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      {{- toYaml $v.selectors.cnpgInstances | nindent 6 }}
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - {{- include "netpol.ns" $ns.catalog | nindent 10 }}
+          podSelector:
+            matchLabels:
+              {{- toYaml $v.selectors.lakekeeper | nindent 14 }}
+      ports:
+        {{- include "netpol.tcp" (list $v.ports.postgres) | nindent 8 }}
+---
+# Flow: `make postgres-check` helm test pod (lh-catalog) -> Postgres 5432.
+# Listed in the docs/architecture.md matrix; keeps the existing check target
+# (charts/postgres templates/tests) working with the policies on.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-postgres-check-to-postgres-ingress
+  namespace: {{ $ns.storage }}
+  labels:
+    {{- include "netpol.labels" . | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      {{- toYaml $v.selectors.cnpgInstances | nindent 6 }}
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - {{- include "netpol.ns" $ns.catalog | nindent 10 }}
+          podSelector:
+            matchLabels:
+              {{- toYaml $v.selectors.postgresCheck | nindent 14 }}
+      ports:
+        {{- include "netpol.tcp" (list $v.ports.postgres) | nindent 8 }}
+---
+# Flow: CNPG operator (lh-ops) -> instances, status port 8000 and 5432.
+# Ingress half; the egress half is allow-cnpg-operator-to-instances-egress
+# in lh-ops.
+# No instance-to-instance allow: fine at instances: 1
+# (charts/postgres/values.yaml). Raising instances needs a new allow between
+# CNPG instances (5432 for replication and status 8000) and a matrix row in
+# docs/architecture.md, or replication breaks.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-cnpg-operator-to-instances-ingress
+  namespace: {{ $ns.storage }}
+  labels:
+    {{- include "netpol.labels" . | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      {{- toYaml $v.selectors.cnpgInstances | nindent 6 }}
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - {{- include "netpol.ns" $ns.ops | nindent 10 }}
+          podSelector:
+            matchLabels:
+              {{- toYaml $v.selectors.cnpgOperator | nindent 14 }}
+      ports:
+        {{- include "netpol.tcp" (list $v.ports.cnpgStatus $v.ports.postgres) | nindent 8 }}
+---
+# Flow: CNPG instances -> API server. Instance manager (and the initdb/join
+# Job pods of the same Cluster) watch and update their Cluster.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-cnpg-instances-to-apiserver
+  namespace: {{ $ns.storage }}
+  labels:
+    {{- include "netpol.labels" . | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      {{- toYaml $v.selectors.cnpgCluster | nindent 6 }}
+  policyTypes:
+    - Egress
+  egress:
+    {{- include "netpol.apiServerEgress" . | nindent 4 }}

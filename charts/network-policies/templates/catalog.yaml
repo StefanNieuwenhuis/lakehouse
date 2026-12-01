@@ -1,0 +1,168 @@
+{{- /*
+lh-catalog: Lakekeeper (catalog Deployment, db-migration Job), the bootstrap
+Job and the postgres-check helm test pod.
+*/ -}}
+{{- $v := .Values }}
+{{- $ns := $v.namespaces }}
+---
+# Flow: Lakekeeper and its migration Job -> Postgres 5432. Egress half; the
+# ingress half is allow-lakekeeper-to-postgres-ingress in lh-storage.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-lakekeeper-to-postgres-egress
+  namespace: {{ $ns.catalog }}
+  labels:
+    {{- include "netpol.labels" . | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      {{- toYaml $v.selectors.lakekeeper | nindent 6 }}
+  policyTypes:
+    - Egress
+  egress:
+    - to:
+        - {{- include "netpol.ns" $ns.storage | nindent 10 }}
+          podSelector:
+            matchLabels:
+              {{- toYaml $v.selectors.cnpgInstances | nindent 14 }}
+      ports:
+        {{- include "netpol.tcp" (list $v.ports.postgres) | nindent 8 }}
+---
+# Flow: `make postgres-check` helm test pod -> Postgres 5432. Listed in
+# the docs/architecture.md matrix; keeps the existing check target working.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-postgres-check-to-postgres-egress
+  namespace: {{ $ns.catalog }}
+  labels:
+    {{- include "netpol.labels" . | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      {{- toYaml $v.selectors.postgresCheck | nindent 6 }}
+  policyTypes:
+    - Egress
+  egress:
+    - to:
+        - {{- include "netpol.ns" $ns.storage | nindent 10 }}
+          podSelector:
+            matchLabels:
+              {{- toYaml $v.selectors.cnpgInstances | nindent 14 }}
+      ports:
+        {{- include "netpol.tcp" (list $v.ports.postgres) | nindent 8 }}
+---
+# Flow: Lakekeeper and the bootstrap Job -> SeaweedFS S3. Egress half; the
+# ingress half is allow-lakekeeper-bootstrap-to-s3-ingress in lh-storage.
+# Two policies select the two pod sets; this one is Lakekeeper (catalog).
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-lakekeeper-to-s3-egress
+  namespace: {{ $ns.catalog }}
+  labels:
+    {{- include "netpol.labels" . | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      {{- toYaml $v.selectors.lakekeeper | nindent 6 }}
+      app.kubernetes.io/component: {{ $v.selectors.lakekeeperComponents.catalog }}
+  policyTypes:
+    - Egress
+  egress:
+    - to:
+        - {{- include "netpol.ns" $ns.storage | nindent 10 }}
+          podSelector:
+            matchLabels:
+              {{- toYaml $v.selectors.seaweedfsS3 | nindent 14 }}
+      ports:
+        {{- include "netpol.tcp" $v.ports.seaweedfs.s3 | nindent 8 }}
+---
+# Flow: Lakekeeper and the bootstrap Job -> SeaweedFS S3 (bootstrap Job
+# half). The bootstrap Job creates bucket lakehouse.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-bootstrap-to-s3-egress
+  namespace: {{ $ns.catalog }}
+  labels:
+    {{- include "netpol.labels" . | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      {{- toYaml $v.selectors.bootstrap | nindent 6 }}
+  policyTypes:
+    - Egress
+  egress:
+    - to:
+        - {{- include "netpol.ns" $ns.storage | nindent 10 }}
+          podSelector:
+            matchLabels:
+              {{- toYaml $v.selectors.seaweedfsS3 | nindent 14 }}
+      ports:
+        {{- include "netpol.tcp" $v.ports.seaweedfs.s3 | nindent 8 }}
+---
+# Flow: bootstrap Job -> Lakekeeper (management API, TCP 8181). Both halves
+# are in lh-catalog: egress from the Job here, ingress on Lakekeeper in
+# allow-lakekeeper-ingress below.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-bootstrap-to-lakekeeper-egress
+  namespace: {{ $ns.catalog }}
+  labels:
+    {{- include "netpol.labels" . | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      {{- toYaml $v.selectors.bootstrap | nindent 6 }}
+  policyTypes:
+    - Egress
+  egress:
+    - to:
+        - podSelector:
+            matchLabels:
+              {{- toYaml $v.selectors.lakekeeper | nindent 14 }}
+              app.kubernetes.io/component: {{ $v.selectors.lakekeeperComponents.catalog }}
+      ports:
+        {{- include "netpol.tcp" (list $v.ports.lakekeeper) | nindent 8 }}
+---
+# Flows into Lakekeeper on TCP 8181:
+#   bootstrap Job (lh-catalog) -> Lakekeeper;
+#   smoke Job (lh-ops) -> Lakekeeper REST (ingress half; the egress half is
+#   allow-smoke-to-lakekeeper-egress in lh-ops).
+# Label-based allow (inherent to NetworkPolicy): any lh-ops pod labelled
+# app.kubernetes.io/name=smoke-phase1 gets it, not only the smoke Job. Only
+# someone who can create pods in lh-ops can use that (verify-netpol's
+# control pod relies on it).
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-lakekeeper-ingress
+  namespace: {{ $ns.catalog }}
+  labels:
+    {{- include "netpol.labels" . | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      {{- toYaml $v.selectors.lakekeeper | nindent 6 }}
+      app.kubernetes.io/component: {{ $v.selectors.lakekeeperComponents.catalog }}
+  policyTypes:
+    - Ingress
+  ingress:
+    # bootstrap Job -> Lakekeeper
+    - from:
+        - podSelector:
+            matchLabels:
+              {{- toYaml $v.selectors.bootstrap | nindent 14 }}
+      ports:
+        {{- include "netpol.tcp" (list $v.ports.lakekeeper) | nindent 8 }}
+    # smoke Job -> Lakekeeper REST
+    - from:
+        - {{- include "netpol.ns" $ns.ops | nindent 10 }}
+          podSelector:
+            matchLabels:
+              {{- toYaml $v.selectors.smoke | nindent 14 }}
+      ports:
+        {{- include "netpol.tcp" (list $v.ports.lakekeeper) | nindent 8 }}

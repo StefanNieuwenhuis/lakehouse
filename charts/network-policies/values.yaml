@@ -1,0 +1,95 @@
+---
+# Values for charts/network-policies (issue #17). Every port below carries its
+# source; the full list is in charts/network-policies/README.md.
+
+# The lh- namespaces this chart puts policies in (ADR-0006).
+namespaces:
+  storage: lh-storage
+  catalog: lh-catalog
+  ops: lh-ops
+
+# Cluster DNS: CoreDNS pods in kube-system (label k8s-app=kube-dns, as set by
+# kubeadm/minikube; checked on the live cluster), UDP and TCP 53.
+dns:
+  namespace: kube-system
+  podLabels:
+    k8s-app: kube-dns
+  port: 53
+
+# Kubernetes API server, as the pods see it after kube-proxy's DNAT of
+# kubernetes.default.svc (443 -> endpoint). Calico evaluates policy on the
+# translated address, so the allow names the endpoint, not the ClusterIP.
+# At install time the chart reads EndpointSlice default/kubernetes (Helm
+# lookup) and uses its addresses and port. `endpoints` overrides that lookup.
+# The fallback is used only when both are empty, which is always the case
+# under `helm template` (no cluster):
+#   ASSUMPTION: 192.168.49.2 is minikube's first docker-driver node IP; the
+#   actual IP depends on the docker network minikube picks for the profile
+#   (profile dev on this host: 192.168.76.2). 8443 is minikube's apiserver
+#   port (minikube constants.APIServerPort; EndpointSlice default/kubernetes
+#   on the live cluster reports 8443).
+apiServer:
+  endpoints: []
+  fallback:
+    - ip: 192.168.49.2
+      port: 8443
+
+# Pod selectors, checked against the live pods and the chart sources.
+selectors:
+  # charts/cnpg-operator -> cloudnative-pg chart: selectorLabels
+  cnpgOperator:
+    app.kubernetes.io/name: cloudnative-pg
+  # Every pod CNPG creates for a Cluster (instances and initdb/join Jobs)
+  # carries cnpg.io/cluster=<cluster name> (CNPG docs, "Labels and
+  # annotations"). Cluster name from charts/postgres.
+  cnpgCluster:
+    cnpg.io/cluster: postgres
+  # The PostgreSQL instance pods only (not the initdb/join Job pods).
+  cnpgInstances:
+    cnpg.io/cluster: postgres
+    cnpg.io/podRole: instance
+  # charts/lakekeeper -> lakekeeper chart: catalog Deployment and
+  # db-migration Job share name/instance and differ in component.
+  lakekeeper:
+    app.kubernetes.io/name: lakekeeper
+    app.kubernetes.io/instance: lakekeeper
+  lakekeeperComponents:
+    catalog: catalog
+    migration: db-migration
+  # charts/lakekeeper-bootstrap templates/job.yaml pod labels.
+  bootstrap:
+    app.kubernetes.io/name: lakekeeper-bootstrap
+  # tests/smoke/phase1/job.yaml pod labels.
+  smoke:
+    app.kubernetes.io/name: smoke-phase1
+  # Every SeaweedFS pod (master, volume, filer, s3) and the chart's helm test
+  # pod carry app.kubernetes.io/name=seaweedfs.
+  seaweedfs:
+    app.kubernetes.io/name: seaweedfs
+  seaweedfsS3:
+    app.kubernetes.io/name: seaweedfs
+    app.kubernetes.io/component: s3
+  # `make postgres-check` helm test pod (charts/postgres, runs in lh-catalog).
+  postgresCheck:
+    app.kubernetes.io/name: postgres
+    app.kubernetes.io/component: check
+
+ports:
+  # CNPG: PostgreSQL 5432 and instance manager status 8000 (CNPG
+  # pkg/management/url: PostgresPort=5432, StatusPort=8000; container ports
+  # postgresql/status on the live instance pod).
+  postgres: 5432
+  cnpgStatus: 8000
+  # CNPG operator webhook container port: cloudnative-pg chart
+  # values.yaml webhook.port (9443), passed as --webhook-port.
+  cnpgWebhook: 9443
+  # Lakekeeper REST/management: lakekeeper chart
+  # templates/catalog/catalog-deployment.yaml containerPort http 8181.
+  lakekeeper: 8181
+  # SeaweedFS chart values.yaml: master port/grpcPort 9333/19333, volume
+  # 8080/18080, filer 8888/18888, s3 port 8333 (charts/seaweedfs sets 8333).
+  seaweedfs:
+    master: [9333, 19333]
+    volume: [8080, 18080]
+    filer: [8888, 18888]
+    s3: [8333]
