@@ -310,13 +310,14 @@ test: test-python test-fixtures test-charts
 
 # tests/ includes tests/tools/ (the tools/board.sh tests, which stub gh on PATH
 # and need the pinned jq: check-jq provides it, and $(TOOLS_DIR) goes first on
-# PATH so it wins over any other jq).
+# PATH so it wins over any other jq). Prepare sops and age before pytest starts:
+# deploy tests invoke make concurrently and share the default TOOLS_DIR.
 # pytest exits 5 when it collects no tests. That is a pass here: the suite is
 # allowed to be empty until the first tests land. Any other non-zero code fails.
 # -n auto (pytest-xdist, ADR-0008) runs one worker per core; every test keeps
 # its state in its own temp dir (tmp_path, or tempfile in the stdlib-only hook
 # tests), so the tests do not share files and need no xdist_group.
-test-python: check-uv check-jq
+test-python: check-uv check-jq check-sops check-age
 	@echo "==> pytest -n auto (testpaths: tests, .claude/hooks/tests)"
 	@PATH="$(TOOLS_DIR):$$PATH" $(UV_RUN) pytest -n auto; rc=$$?; \
 	if [ $$rc -eq 5 ]; then echo "pytest: no tests collected, treating as pass"; exit 0; fi; \
