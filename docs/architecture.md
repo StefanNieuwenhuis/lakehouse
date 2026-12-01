@@ -2,7 +2,7 @@
 
 This document describes the target architecture of the local lakehouse, its components, how they connect, and the delivery phases with their gates. The decisions behind it are in [`docs/adr/`](adr/).
 
-Last updated: 2026-11-30 (Phase 1 planning, amended after the PR #14 review, after spike #3, for the naming conventions in ADR-0007, for the Phase 1 follow-up issues in the waves table (#61), and for the bootstrap hardening follow-ups #66 and #67).
+Last updated: 2026-11-30 (Phase 1 planning, amended after the PR #14 review, after spike #3, for the naming conventions in ADR-0007, for the Phase 1 follow-up issues in the waves table (#61), and for the bootstrap hardening follow-ups #66 and #67). Amended 2026-12-01 for the wave 7 tool-guard issues #87, #88 and #89 (ADR-0009).
 
 ## Overview
 
@@ -161,6 +161,9 @@ The top-level `Makefile` only includes one file per area (ADR-0006):
 - `helm uninstall` is allowed only with `-n lh-[a-z]+`;
 - `minikube delete` is allowed only for profile `spike`;
 - the secret-leak rules from ADR-0005 apply;
+- a bare `git push` is blocked when the branch it pushes is `main`. Planned (#88): the branch is read in the directory the push really runs in, taking a preceding `cd`/`pushd` and `git -C` into account, and an unresolvable directory blocks;
+- an argument with an invalid bracket range must not crash the guard on Python 3.9 (planned, #87);
+- per-agent Bash limits (ADR-0009, Proposed; planned, #89): keyed on the hook input's `agent_type`, with the policy in `.claude/hooks/agent_policy.json`. The orchestrator and reviewer get an allowlist, checked for every command of a chained line and of nested shells. The data-engineer gets deny rules for cluster writes. Other agents and the main session keep the rules above. A missing or malformed policy blocks subagent Bash calls (fail closed);
 - every rule has unit tests in `.claude/hooks/tests/`, run by `make test`.
 
 ## Ownership and review of process files
@@ -194,6 +197,7 @@ At most **three agents** work at the same time. A wave starts when the issues it
 | 4 | 10 Lakekeeper; 12 smoke gate (in development); 46 `DEPLOY_READY` wait-loop test; 47 `postgres-check` Pod cleanup on undeploy | 46 and 47 need 9 |
 | 5 | 11 bootstrap, then 12's gate run and PR; 51 reset release values on deploy; 58 image digest pin check; 59 deploy straight after undeploy (minikube hostPath); 60 `UNDEPLOY_TEST_PODS` loop test; 66 bootstrap hardening (jq, escaped keys, credential sync); 67 `bootstrap.sh` unit tests | 58 needs 10 and 53. 59 and 60 need 47. 66 needs 11. 67 needs 66 |
 | 6 | 17 NetworkPolicies | Needs 11 and 12. The gate runs again with policies on |
+| 7 | Stricter tool guards, all test-engineer, each its own `needs-human-read` PR under `.claude/hooks/`: 87 bracket-range crash on Python 3.9; 88 `git push` checked in the directory it runs in; 89 per-agent Bash allowlists (ADR-0009) | Order 87, 88, 89, to avoid conflicts in `block_destructive.py`. 52 may interleave. 89 needs ADR-0009 merged |
 
 ## Phases and gates
 
