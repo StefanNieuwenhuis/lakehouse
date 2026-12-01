@@ -29,8 +29,8 @@ spec:
       ports:
         {{- include "netpol.tcp" (list $v.ports.postgres) | nindent 8 }}
 ---
-# Flow: `make postgres-check` helm test pod -> Postgres 5432. Not in the
-# docs/architecture.md matrix: kept so the existing check target still works.
+# Flow: `make postgres-check` helm test pod -> Postgres 5432. Listed in
+# the docs/architecture.md matrix; keeps the existing check target working.
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:

@@ -100,12 +100,13 @@ Each `lh-` namespace gets default-deny for ingress and egress. Allows use core `
 | `lh-ops` smoke Job | `lh-catalog` Lakekeeper | TCP 8181 (verify) | Iceberg REST and remote signing |
 | `lh-ops` smoke Job | `lh-storage` SeaweedFS S3 | TCP 8333 (verify) | Signed S3 data traffic goes straight to the store |
 | `lh-catalog` Lakekeeper and migration Job | `lh-storage` Postgres | TCP 5432 | Catalog database |
+| `lh-catalog` `make postgres-check` helm test pod (selected by its own labels, not the whole namespace) | `lh-storage` Postgres | TCP 5432 | Postgres chart test (`charts/postgres` `templates/tests`) |
 | `lh-catalog` Lakekeeper and bootstrap Job | `lh-storage` SeaweedFS S3 | TCP 8333 (verify) | Bucket creation, storage validation |
 | `lh-catalog` bootstrap Job | `lh-catalog` Lakekeeper | TCP 8181 (verify) | Management API |
 | `lh-ops` CNPG operator | `lh-storage` Postgres pods | TCP 8000 (status, verify), TCP 5432 | Instance manager status, management |
 | Kubernetes API server | `lh-ops` CNPG operator webhook | TCP 9443 (verify) | Admission webhooks |
 | `lh-ops` CNPG operator, `lh-storage` CNPG instances | Kubernetes API server | apiserver endpoint, TCP 8443 in minikube (verify) | Watch and status updates |
-| within `lh-storage` | SeaweedFS components | master 9333/19333, volume 8080/18080, filer 8888/18888, s3 8333 (verify) | Internal SeaweedFS traffic |
+| within `lh-storage` | SeaweedFS components | master 9333/19333, volume 8080/18080, filer 8888/18888, s3 8333 (verify) | Internal SeaweedFS traffic. Also covers the SeaweedFS helm test pod (`make storage-check`), which carries `app.kubernetes.io/name=seaweedfs` |
 
 Negative checks: for example, a non-operator pod in `lh-ops` can't reach Postgres on 5432, and `lh-ops` can't reach Postgres except from the operator. The Phase 1 gate must pass with the policies on.
 
