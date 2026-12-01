@@ -1,17 +1,19 @@
 """CI-safe tests for the `make bootstrap` Job flow in mk/deploy.mk (#11).
 
 No cluster is needed. HELM and KUBECTL are stubs that append their arguments
-to one shared log. The helm stub answers `history` with revision 7, so the Job
-is lakekeeper-bootstrap-7. The kubectl stub answers `get job` with
-FAKE_JOB_CONDS and `logs` with a fixed line (or fails when FAKE_LOGS_EXIT is
-set). CLUSTER_LOCK_DIR points at a temp dir, so the real host lock is never
-touched.
+to one shared log. The helm stub answers `history` with FAKE_HISTORY, by
+default revision 7, so the Job is lakekeeper-bootstrap-7. The kubectl stub
+answers `get job` with FAKE_JOB_CONDS and `logs` with a fixed line (or fails
+when FAKE_LOGS_EXIT is set). CLUSTER_LOCK_DIR points at a temp dir, so the
+real host lock is never touched.
 
 Test names map to the acceptance criteria of #11:
 - Job Complete: exit 0 and the Job's logs are printed;
 - Job Failed or not finished in time: non-zero, and the logs are still printed;
 - bootstrap takes the cluster lock, and `deploy` runs it last under its own
   lock (re-entrant), so a failed bootstrap fails `make deploy`.
+And from #67: a helm history without a revision (read with the pinned jq)
+fails with the existing `no revision` error and waits for no Job.
 """
 
 import os
@@ -51,7 +53,7 @@ def boot_env(tmp_path):
     fake_helm = tmp_path / "helm"
     fake_helm.write_text(
         f'#!/bin/sh\necho "helm $*" >> "{log}"\n'
-        f"[ \"$1\" = history ] && echo '{HISTORY}'\nexit 0\n"
+        '[ "$1" = history ] && printf \'%s\\n\' "$FAKE_HISTORY"\nexit 0\n'
     )
     fake_kubectl = tmp_path / "kubectl"
     fake_kubectl.write_text(
@@ -73,6 +75,7 @@ def boot_env(tmp_path):
         KUBECTL=str(fake_kubectl),
         SECRETS_SCRIPT=str(fake_secrets),
         FAKE_JOB_CONDS="Complete",
+        FAKE_HISTORY=HISTORY,
     )
     return env, log
 
@@ -165,4 +168,20 @@ def test_failed_bootstrap_fails_deploy_and_releases_the_lock(boot_env):
     assert res.returncode != 0
     assert LOG_LINE in res.stdout
     assert f"job/{JOB} Failed" in res.stderr
+    assert not Path(env["CLUSTER_LOCK_DIR"]).exists()
+
+
+@pytest.mark.parametrize(
+    "history",
+    ["[]", '[{"status":"deployed","chart":"lakekeeper-bootstrap-0.1.0"}]', ""],
+    ids=["empty-list", "no-revision-field", "no-output"],
+)
+def test_helm_history_without_revision_fails_with_no_revision_error(boot_env, history):
+    env, log = boot_env
+    res = make({**env, "FAKE_HISTORY": history}, "bootstrap")
+    assert res.returncode != 0
+    assert (
+        "ERROR: bootstrap: no revision for release lakekeeper-bootstrap" in res.stderr
+    )
+    assert calls(log) == [UPGRADE, HISTORY_CALL]
     assert not Path(env["CLUSTER_LOCK_DIR"]).exists()
