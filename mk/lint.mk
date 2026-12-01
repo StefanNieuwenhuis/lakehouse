@@ -1,5 +1,5 @@
 # mk/lint.mk - owner: test-engineer (ADR-0006).
-# Targets: lint, test, test-fixtures, check-conventions (check-title,
+# Targets: lint, test, check-make, test-fixtures, check-conventions (check-title,
 # check-branch), node-deps, check-lychee, check-jq, check-sops, check-age,
 # secrets-scan (check-gitleaks, install-gitleaks).
 #
@@ -11,7 +11,7 @@
 UV     ?= uv
 UV_RUN := $(UV) run --locked
 
-.PHONY: lint test check-uv lint-yaml lint-python lint-sql lint-shell test-python \
+.PHONY: lint test check-make check-uv lint-yaml lint-python lint-sql lint-shell test-python \
         lint-markdown lint-links lint-links-external check-lychee \
         check-jq check-sops check-age check-conventions node-deps lint-workflows \
         check-title check-branch check-link-file test-fixtures lint-lockfile check-lockfile \
@@ -22,8 +22,36 @@ check-uv:
 	  echo "ERROR: uv not found. Install the version pinned in pyproject.toml ([tool.uv] required-version)." >&2; \
 	  exit 1; }
 
-## lint: every linter; fails on the first one that reports a problem.
-lint: lint-yaml lint-python lint-sql lint-shell lint-markdown lint-links lint-workflows lint-lockfile lint-charts
+# --- Parallel lint and test, GNU make 4.0 or later (ADR-0008, #82) -----------
+# lint and test run their independent sub-targets in one sub-make with -j and
+# --output-sync=target, so each sub-target's output is printed in one block
+# when it finishes. --output-sync was added in GNU make 4.0, so both depend on
+# check-make. -j is scoped to these two sub-makes and never set in MAKEFLAGS:
+# cluster targets (deploy, undeploy, bootstrap, secrets, smoke-phase*) stay
+# serial. A failing sub-target fails the sub-make, and so the parent target.
+# check-make uses only make 3.81 syntax, so an old make reaches its message.
+# Shared prerequisites (check-uv, check-lychee, check-helm, ...) are built once
+# per sub-make; ensure_tool.sh renames each download into place, so separate
+# make runs fetching the same tool cannot race either.
+MAKE_MIN_MAJOR := 4
+LINT_TARGETS   := lint-yaml lint-python lint-sql lint-shell lint-markdown lint-links \
+                  lint-workflows lint-lockfile lint-charts
+TEST_TARGETS   := test-python test-fixtures test-charts
+PARALLEL_MAKE   = $(MAKE) --no-print-directory -j --output-sync=target
+
+check-make:
+	@v='$(MAKE_VERSION)'; major="$${v%%.*}"; \
+	case "$$major" in ''|*[!0-9]*) major=0 ;; esac; \
+	if [ "$$major" -lt $(MAKE_MIN_MAJOR) ]; then \
+	  echo "ERROR: GNU make $(MAKE_MIN_MAJOR).0 or later is required, found: $${v:-unknown version} ($(MAKE))." >&2; \
+	  echo "make lint and make test run their checks in parallel with --output-sync, which GNU make 3.81 (the macOS default) does not have (ADR-0008)." >&2; \
+	  echo "Install it with 'brew install make', then run 'gmake lint' and 'gmake test', or put Homebrew's gnubin first on PATH:" >&2; \
+	  echo '  export PATH="$$(brew --prefix)/opt/make/libexec/gnubin:$$PATH"' >&2; \
+	  exit 1; fi
+
+## lint: every linter, in parallel; fails if any of them reports a problem.
+lint: check-make
+	@$(PARALLEL_MAKE) $(LINT_TARGETS)
 	@echo "==> lint: all checks passed"
 
 lint-yaml: check-uv
@@ -304,8 +332,9 @@ check-conventions: node-deps
 	  echo "check-conventions: FAILED (rules: docs/adr/0007-conventional-commits-and-branches.md)" >&2; exit 1; fi; \
 	echo "==> check-conventions: passed"
 
-## test: unit and data tests, plus chart tests.
-test: test-python test-fixtures test-charts
+## test: unit and data tests, plus chart tests, in parallel.
+test: check-make
+	@$(PARALLEL_MAKE) $(TEST_TARGETS)
 	@echo "==> test: all checks passed"
 
 # tests/ includes tests/tools/ (the tools/board.sh tests, which stub gh on PATH
@@ -334,7 +363,10 @@ check-link-file: check-lychee
 # case of #26, plus an alternative list file to prove the configs read the
 # lists from the file they are given.
 FIXTURES := tests/fixtures/conventions
-EXPECT   := tests/fixtures/expect.sh
+# expect.sh runs "$MAKE"; pass this make so its sub-makes are the same GNU
+# make (4.x) as the parent and understand the -j and --output-sync flags in
+# MAKEFLAGS. A plain `make` may be macOS make 3.81 (#82).
+EXPECT   := MAKE="$(MAKE)" tests/fixtures/expect.sh
 ALT_CONV := CONVENTIONS_FILE=$(CURDIR)/$(FIXTURES)/alt/conventions.yaml
 test-fixtures: node-deps check-lychee
 	@echo "==> fixtures: titles (commitlint)"
