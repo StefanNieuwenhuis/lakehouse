@@ -540,19 +540,86 @@ def expand_home(path):
     return os.path.expanduser(path)
 
 
+def glob_regex_312(pat):
+    """Translate a glob to a regex the way Python 3.12's fnmatch.translate does.
+
+    Python 3.9 keeps an empty (reversed) range such as `z-a` in a bracket set,
+    which `re` rejects. 3.12 drops it: `.[z-ae]nv` reads as `.[e]nv`, a set left
+    empty never matches, and a negated set left empty matches any one
+    character. The bracket-set code below repeats CPython 3.12's; `*` and `?`
+    translate to the same matches without 3.12's backtracking optimisation.
+    """
+    res, i, n = [], 0, len(pat)
+    while i < n:
+        c = pat[i]
+        i += 1
+        if c == "*":
+            res.append(".*")
+        elif c == "?":
+            res.append(".")
+        elif c != "[":
+            res.append(re.escape(c))
+        else:
+            j = i
+            if j < n and pat[j] == "!":
+                j += 1
+            if j < n and pat[j] == "]":
+                j += 1
+            while j < n and pat[j] != "]":
+                j += 1
+            if j >= n:
+                res.append("\\[")
+                continue
+            chunks = []
+            k = i + 2 if pat[i] == "!" else i + 1
+            while True:
+                k = pat.find("-", k, j)
+                if k < 0:
+                    break
+                chunks.append(pat[i:k])
+                i = k + 1
+                k = k + 3
+            chunk = pat[i:j]
+            if chunk:
+                chunks.append(chunk)
+            else:
+                chunks[-1] += "-"
+            # Remove empty ranges, as 3.12 does.
+            for k in range(len(chunks) - 1, 0, -1):
+                if chunks[k - 1][-1] > chunks[k][0]:
+                    chunks[k - 1] = chunks[k - 1][:-1] + chunks[k][1:]
+                    del chunks[k]
+            stuff = "-".join(s.replace("\\", r"\\").replace("-", r"\-") for s in chunks)
+            stuff = re.sub(r"([&~|])", r"\\\1", stuff)
+            i = j + 1
+            if not stuff:
+                res.append("(?!)")
+            elif stuff == "!":
+                res.append(".")
+            else:
+                if stuff[0] == "!":
+                    stuff = "^" + stuff[1:]
+                elif stuff[0] in ("^", "["):
+                    stuff = "\\" + stuff
+                res.append(f"[{stuff}]")
+    return "(?s:" + "".join(res) + r")\Z"
+
+
 def env_glob_matches(pattern):
     """Return the ENV_FILE_SAMPLES that `pattern`, read as a glob, matches.
 
     Python 3.9's fnmatch turns an invalid or reversed bracket range such as
-    `[z-a]`, `[R-0]` or `[^-+]` into a regex class that `re.compile` rejects;
-    3.12 compiles it to a class that never matches. Treat that `re.error` as
-    "no match" on both versions, caught only here, so ordinary text with such
-    a range does not trip the guard's general fail-closed path (issue #87).
+    `[z-a]`, `[R-0]` or `[^-+]` into a regex class that `re.compile` rejects,
+    and the guard used to crash and fail closed on ordinary text (issue #87).
+    Catch that `re.error` only here and retry with 3.12's reading of the glob,
+    so `.[z-ae]nv` still matches `.env` on both versions. Any error in the
+    retry propagates to the guard's general fail-closed path.
     """
     try:
         return [f for f in ENV_FILE_SAMPLES if fnmatch.fnmatchcase(f, pattern)]
     except re.error:
-        return []
+        regex = re.compile(glob_regex_312(pattern))
+        return [f for f in ENV_FILE_SAMPLES if regex.match(f)]
 
 
 def secret_path_reason(token):

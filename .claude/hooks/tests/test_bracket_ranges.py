@@ -145,5 +145,124 @@ class EnvGlobsStillBlockedTest(BracketRangeTestCase):
         self.assertBlockedByRule("cat .[e]nv x/[R-0]")
 
 
+class MixedSetTest(BracketRangeTestCase):
+    """AC2: a set holding a reversed range plus a letter that matches .env blocks.
+
+    Python 3.12 drops the empty range and keeps the rest of the set; the hook
+    must read the set the same way on 3.9 instead of treating it as no match
+    (review of PR #101). Bash expands each of these to `.env`.
+    """
+
+    # Built by concatenation so no reader mistakes them for plain sets.
+    MIXED = (
+        ".[" + "z-a" + "e]nv",
+        ".[" + "z-ae" + "]nv*",
+        ".[" + "e" + "z-a" + "]nv",
+        ".[" + "^-+" + "e]nv",
+        ".[" + "!z-a" + "X]nv",  # negated set without e: matches e
+        ".[" + "!z-a" + "]nv",  # negated set left empty: any one character
+        ".e[" + "R-0" + "n]v",
+    )
+
+    def test_ac2_env_glob_matches_mixed_set_finds_env(self):
+        for pattern in self.MIXED:
+            with self.subTest(pattern=pattern):
+                self.assertIn(".env", self.module.env_glob_matches(pattern))
+
+    def test_ac2_mixed_set_globs_blocked(self):
+        for pattern in self.MIXED:
+            for form in ("cat {g}", "grep KEY {g}", "cat ./{g}"):
+                cmd = form.format(g=pattern)
+                with self.subTest(cmd=cmd):
+                    self.assertBlockedByRule(cmd)
+
+    def test_ac2_mixed_set_blocked_in_wrappers_and_chains(self):
+        for form in ["{cmd}"] + WRAPPED + CHAINED:
+            cmd = form.format(cmd="cat .[" + "z-a" + "e]nv")
+            with self.subTest(cmd=cmd):
+                self.assertBlockedByRule(cmd)
+
+    def test_ac1_mixed_set_without_env_letter_allowed(self):
+        self.assertAllowed("cat .[" + "z-a" + "x]nv")
+        self.assertAllowed("cat .[" + "!z-a" + "e]nv")
+
+
+class Python312ParityTest(BracketRangeTestCase):
+    """AC1/AC2: the 3.9 retry reads a glob exactly as the stdlib does on 3.12."""
+
+    PATTERNS = (
+        ".env",
+        ".e*",
+        ".[e]nv",
+        ".[!x]nv*",
+        ".[a-z]nv",
+        "[]]x",
+        "[!]]x",
+        "[a-]",
+        "[-a]",
+        "[a-c-e]",
+        "[!-]",
+        "a[b",
+        "*.?ops",
+        "[&~|]",
+        "[\\]",
+        "x[^a]",
+        "[[]",
+    )
+    NAMES = (
+        ".env",
+        ".env.dev",
+        ".env.dev.sops",
+        ".xnv",
+        "]x",
+        "ax",
+        "a",
+        "-",
+        "c",
+        "e",
+        "a[b",
+        "x.sops",
+        "&",
+        "|",
+        "\\",
+        "x^",
+        "xb",
+        "[",
+    )
+
+    def test_ac1_glob_regex_312_agrees_with_stdlib_where_stdlib_compiles(self):
+        fnmatchcase = self.module.fnmatch.fnmatchcase
+        for pattern in self.PATTERNS:
+            regex = re.compile(self.module.glob_regex_312(pattern))
+            for name in self.NAMES:
+                with self.subTest(pattern=pattern, name=name):
+                    expected = fnmatchcase(name, pattern)
+                    self.assertEqual(bool(regex.match(name)), expected)
+
+    def test_ac1_glob_regex_312_drops_empty_ranges(self):
+        cases = {
+            "[" + "z-a" + "]": "(?s:(?!))\\Z",
+            "[" + "!z-a" + "]": "(?s:.)\\Z",
+            "[" + "z-ae" + "]": "(?s:[e])\\Z",
+            "[" + "^-+" + "]": "(?s:(?!))\\Z",
+        }
+        for pattern, regex in cases.items():
+            with self.subTest(pattern=pattern):
+                self.assertEqual(self.module.glob_regex_312(pattern), regex)
+
+    def test_ac1_error_in_the_retry_fails_closed(self):
+        payload = {"tool_name": "Bash", "tool_input": {"command": "cat .[z-a]"}}
+        payload["cwd"] = os.getcwd()
+        with (
+            mock.patch.object(
+                self.module.fnmatch, "fnmatchcase", side_effect=re.error("injected")
+            ),
+            mock.patch.object(self.module, "glob_regex_312", return_value="["),
+        ):
+            code, _, err = run_entrypoint(self.module, payload)
+        self.assertEqual(code, BLOCK)
+        self.assertIn("the guard failed", err)
+
+
 if __name__ == "__main__":
     unittest.main()
