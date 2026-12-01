@@ -10,7 +10,7 @@ A local data lakehouse that runs on minikube (profile `dev`). An S3 object store
 
 ## Commands
 
-The Makefile is the single entry point. The hooks, CI and slash commands all call it, so add new checks there rather than in those places.
+The Makefile is the single entry point. The hooks, CI and slash commands all call it, so add new checks there rather than in those places. It requires GNU make 4.0 or later ([ADR-0008](docs/adr/0008-fast-local-checks-and-stop-hook-result-cache.md), #82). macOS ships make 3.81, so install it with `brew install make` and run `gmake`, or put Homebrew's `gnubin` on `PATH`.
 
 - `make lint`: all linters. Run by CI, the Stop hook and `/implement`.
 - `make test`: unit and data tests. Run by the Stop hook and `/implement`.
@@ -28,7 +28,7 @@ Each listed path has exactly one owning agent, defined in `.claude/agents/`. Unl
 |---|---|
 | `infra/minikube/`, `charts/`, `mk/cluster.mk`, `mk/deploy.mk`, `scripts/` | platform-engineer: cluster, Helm, networking, storage, catalog, cluster lock |
 | `pipelines/dagster/`, `pipelines/dbt/` | data-engineer: ingestion, assets, dbt models. Read-only kubectl only. |
-| `tests/smoke/`, `Makefile`, `mk/lint.mk`, `mk/helm.mk`, `mk/smoke.mk`, `.github/workflows/ci.yml`, `.claude/hooks/`, `.claude/settings.json`, `pyproject.toml`, `uv.lock` | test-engineer |
+| `tests/`, `Makefile`, `mk/lint.mk`, `mk/helm.mk`, `mk/smoke.mk`, `.github/workflows/ci.yml`, `.claude/hooks/`, `.claude/settings.json`, `pyproject.toml`, `uv.lock` | test-engineer |
 | `tools/` | test-engineer |
 | `graphify-out/`, `.gitattributes` | test-engineer |
 | `docs/adr/`, `docs/architecture.md`, `docs/conventions.yaml`, `CLAUDE.md`, `README.md`, `.claude/agents/` (except `orchestrator.md` and `reviewer.md`, which only Stefan changes) | orchestrator: plans, ADRs, issues and process docs; never code, no git writes |
