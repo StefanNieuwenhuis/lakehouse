@@ -231,8 +231,12 @@ undeploy-locked: no-rotate
 	if [ -z "$(strip $(DEPLOY_RELEASES))" ]; then echo "==> undeploy: no releases in DEPLOY_RELEASES yet"; fi; \
 	for pair in $(BOOTSTRAP_RELEASE) $(DEPLOY_RELEASES); do $(SPLIT_PAIR); done; \
 	for t in $(UNDEPLOY_TEST_PODS); do \
-	  tns="$${t#*=}"; tns="$${tns%%/*}"; \
-	  case "$$tns" in ''|*[![:lower:]]*) echo "ERROR: bad UNDEPLOY_TEST_PODS entry '$$t' (want <release>=<ns>/<pod>, ns in [a-z]+)" >&2; exit 1 ;; esac; \
+	  trel="$${t%%=*}"; tns="$${t#*=}"; pod="$${tns#*/}"; tns="$${tns%%/*}"; \
+	  case "$$t" in *=*/*) ok=1 ;; *) ok=0 ;; esac; \
+	  case "$$trel" in '') ok=0 ;; esac; \
+	  case "$$tns" in ''|*[![:lower:]]*) ok=0 ;; esac; \
+	  case "$$pod" in ''|*/*) ok=0 ;; esac; \
+	  if [ "$$ok" -ne 1 ]; then echo "ERROR: bad UNDEPLOY_TEST_PODS entry '$$t' (want <release>=<ns>/<pod>: release non-empty, ns in [a-z]+, pod non-empty without '/')" >&2; exit 1; fi; \
 	done; \
 	for pair in $(BOOTSTRAP_RELEASE) $(strip $(call reverse,$(DEPLOY_RELEASES))); do \
 	  $(SPLIT_PAIR); \

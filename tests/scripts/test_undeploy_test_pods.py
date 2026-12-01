@@ -178,19 +178,7 @@ def test_two_entries_for_one_release_run_in_list_order_after_its_uninstall(
         pytest.param("c=Catalog/bee", id="uppercase"),
         pytest.param("c=cat-alog/bee", id="hyphen"),
         pytest.param("c=lh-catalog/bee", id="lh-prefixed"),
-        pytest.param(
-            "c=cat/alog/bee",
-            id="slash",
-            marks=pytest.mark.xfail(
-                strict=True,
-                reason=(
-                    "mk/deploy.mk takes the namespace up to the first '/' and "
-                    "the rest as the pod name, so 'cat/alog' is accepted as "
-                    "lh-cat plus pod 'alog/bee'; follow-up issue for "
-                    "platform-engineer"
-                ),
-            ),
-        ),
+        pytest.param("c=cat/alog/bee", id="slash"),
     ],
 )
 def test_bad_namespace_fails_undeploy_before_any_helm_or_kubectl_call(
@@ -213,15 +201,6 @@ def test_bad_namespace_fails_undeploy_before_any_helm_or_kubectl_call(
         pytest.param("catalog/bee", id="no-equals"),
         pytest.param("c=catalog/", id="empty-pod"),
     ],
-)
-@pytest.mark.xfail(
-    strict=True,
-    reason=(
-        "mk/deploy.mk checks only the namespace part: an entry without '=' is "
-        "ignored, one without '/' deletes a pod named after the whole entry, "
-        "and an empty pod name reaches kubectl; follow-up issue for "
-        "platform-engineer"
-    ),
 )
 def test_malformed_entry_fails_undeploy_before_any_helm_or_kubectl_call(
     undeploy_env, bad
