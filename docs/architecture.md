@@ -143,7 +143,7 @@ Calico adds about 0.25 CPU and 0.5 GiB in `kube-system`.
   - GNU make 4.0 or later is required;
   - `make lint` and `make test` run their sub-targets with `$(MAKE) -j --output-sync=target`, and cluster targets stay serial;
   - pytest runs in parallel with pinned `pytest-xdist` (`-n auto`);
-  - the Stop and SubagentStop hook runs `make -j lint test` once, and skips the run when the tree is unchanged since the last pass (stamp in the worktree's git dir; `STOP_CHECKS_NO_CACHE=1` forces a full run). CI always runs the full checks.
+  - the Stop and SubagentStop hook runs `make -j lint test` once, and skips the run when the tree is unchanged since the last pass (stamp at `$(git rev-parse --git-dir)/stop-checks.stamp`, which agents never touch by hand; `STOP_CHECKS_NO_CACHE=1` forces a full run). CI always runs the full checks; `test` and `hook-test` must be required checks on `main` before #83 lands.
 - `make secrets-scan` runs gitleaks over the PR diff. `.gitleaks.toml` allowlists only test fixtures.
 
 ## Make targets
@@ -199,7 +199,7 @@ At most **three agents** work at the same time. A wave starts when the issues it
 | 4 | 10 Lakekeeper; 12 smoke gate (in development); 46 `DEPLOY_READY` wait-loop test; 47 `postgres-check` Pod cleanup on undeploy | 46 and 47 need 9 |
 | 5 | 11 bootstrap, then 12's gate run and PR; 51 reset release values on deploy; 58 image digest pin check; 59 deploy straight after undeploy (minikube hostPath); 60 `UNDEPLOY_TEST_PODS` loop test; 66 bootstrap hardening (jq, escaped keys, credential sync); 67 `bootstrap.sh` unit tests | 58 needs 10 and 53. 59 and 60 need 47. 66 needs 11. 67 needs 66 |
 | 6 | 17 NetworkPolicies | Needs 11 and 12. The gate runs again with policies on |
-| 7 | Fast local checks (ADR-0008), in order: 81 parallel pytest with `pytest-xdist`; 82 parallel `make lint` and `make test` with GNU make 4; 83 Stop-hook result cache (`needs-human-read`, ships alone) | No cluster dependencies, runs alongside wave 6. 81 needs ADR-0008 merged. 82 needs 81. 83 needs 82 and 52 |
+| 7 | Fast local checks (ADR-0008, planned in 86), in order: 81 parallel pytest with `pytest-xdist`; 82 parallel `make lint` and `make test` with GNU make 4; 83 Stop-hook result cache (`needs-human-read`, ships alone) | No cluster dependencies, runs alongside wave 6. 81 needs 86 (ADR-0008) merged. 82 needs 81. 83 needs 82, 52, and `test` and `hook-test` as required checks on `main` (set by the user) |
 
 ## Phases and gates
 

@@ -4,7 +4,7 @@ Date: 2026-11-30
 
 ## Status
 
-Proposed (planning for wave 7). Becomes Accepted when the user merges this ADR. Implemented by #81 (pytest-xdist), #82 (parallel `make lint` and `make test`, GNU make 4) and #83 (Stop-hook cache).
+Accepted (issue #86, wave 7). Implemented by #81 (pytest-xdist), #82 (parallel `make lint` and `make test`, GNU make 4) and #83 (Stop-hook cache).
 
 ## Context
 
@@ -23,7 +23,7 @@ Proposed (planning for wave 7). Becomes Accepted when the user merges this ADR. 
 
 - Add `pytest-xdist` as a pinned dev dependency in `pyproject.toml` and `uv.lock` (ADR-0003 already covers pinned Python tools).
 - `make test-python` runs `pytest -n auto`.
-- Tests that share state on disk use per-test paths (`tmp_path`). The cluster-lock and `ensure_tool` tests already do this. A test that cannot be isolated is grouped onto one worker (`xdist_group`) or marked serial, never deleted.
+- Tests that share state on disk use per-test paths (`tmp_path`). The cluster-lock and `ensure_tool` tests already do this. A test that cannot be isolated is grouped onto one worker with `xdist_group`, with a comment that says why. It is never deleted.
 
 ### Parallel make, GNU make 4 or later
 
@@ -35,20 +35,22 @@ Proposed (planning for wave 7). Becomes Accepted when the user merges this ADR. 
 ### Stop-hook result cache
 
 - The hook runs `make -j lint test` in one call, with the same GNU make 4 requirement.
-- After both targets pass, the hook writes a stamp to the worktree's own git directory (`git rev-parse --git-dir`). The stamp is not in the working tree, and each worktree has its own.
+- After both targets pass, the hook writes a stamp to the worktree's own git directory, at `$(git rev-parse --git-dir)/stop-checks.stamp`. The stamp is not in the working tree, and each worktree has its own.
+- Only the hook writes or removes the stamp. Agents never create, copy, edit or delete it by hand; doing so counts as weakening a check. The fixed path lets a later PreToolUse guard block writes to it.
 - The stamp key is a hash of:
   - `HEAD`;
   - the output of `git status --porcelain`;
-  - a hash of the tracked diff (staged and unstaged);
+  - a hash of the tracked diff, staged and unstaged, taken with `git diff --binary` so that edits to binary files change the key;
   - a hash of the contents of untracked files that are not ignored.
 - On the next stop, the hook computes the key again. If it matches the stamp, the hook skips `make` and says so on stderr. On any mismatch, or if the key cannot be computed, it runs the full checks.
 - A failed or timed-out run never writes a stamp. It also removes any old stamp.
 - `STOP_CHECKS_NO_CACHE=1` forces a full run.
 - CI runs the full checks on every PR. It is the backstop, and it never uses the cache.
+- The backstop holds only if the CI `test` and `hook-test` jobs are required status checks on `main`. Today branch protection on `main` requires only `lint` and `helm-template`. Making `test` and `hook-test` required is a precondition for #83 landing. The user sets it.
 
 ## Consequences
 
-- A Stop hook run on an unchanged tree takes seconds, not about 125 s. A full run should drop well below the current time. The new run time is measured in issues A and B.
+- A Stop hook run on an unchanged tree takes seconds, not about 125 s. A full run should drop well below the current time. The new run time is measured in #81 and #82.
 - Contributors need GNU make 4 or later locally. On macOS that is an extra install, and the error message says how.
 - Parallel output is grouped per target, so a failure is still readable. The order of targets in the log can change from run to run.
 - Residual risk: the key leaves out ignored files (`.tools/`, `.env*`, caches), tool versions outside the repo and the environment. A change to only those does not trigger a rerun. `STOP_CHECKS_NO_CACHE=1` and CI cover this.
