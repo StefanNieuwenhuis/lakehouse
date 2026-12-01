@@ -19,6 +19,9 @@
 # found and the version required, and leaves no new binary in $TOOLS_DIR.
 # Progress goes to stderr; stdout is the path.
 #
+# Each binary is copied to a temporary file in $TOOLS_DIR and renamed into
+# place with mv, so concurrent first-time fetches of one tool cannot race (#82).
+#
 # age and age-keygen ship in one release tarball, so fetching either installs
 # both (after the one checksum check) and the other resolves without a download.
 set -euo pipefail
@@ -152,6 +155,25 @@ else
 fi
 [ "$got" = "$sha" ] || die "$tool $want is required, found: $found. Checksum mismatch for $url: expected $sha, got $got. Nothing was installed."
 
+# place <src> <dest>: copy src to a temporary file in $TOOLS_DIR, then rename
+# it onto dest with mv (atomic within one file system). Parallel runs that
+# fetch the same tool (make -j lint test, #82) never see a partly written
+# binary: dest is either the old file or a complete new one. Fails, leaving
+# nothing behind, if dest is a directory (mv would move the file into it).
+staged=""
+place() {
+  [ ! -d "$2" ] || return 1
+  staged="$(mktemp "$TOOLS_DIR/.${2##*/}.XXXXXX")" || return 1
+  if cp "$1" "$staged" && chmod 0755 "$staged" && mv -f "$staged" "$2"; then
+    staged=""
+    return 0
+  fi
+  rm -f "$staged"
+  staged=""
+  return 1
+}
+trap 'rm -rf "$tmp"; [ -z "$staged" ] || rm -f "$staged"' EXIT
+
 # Check the version of everything to be installed before installing any of
 # it, so a bad release leaves nothing behind in $TOOLS_DIR.
 mkdir -p "$TOOLS_DIR"
@@ -166,7 +188,7 @@ if [ -n "$member" ]; then
   moved=()
   for m in $companions; do
     dest="$TOOLS_DIR/${m##*/}"
-    if ! install -m 0755 "$tmp/$m" "$dest"; then
+    if ! place "$tmp/$m" "$dest"; then
       for d in ${moved[@]+"${moved[@]}"}; do rm -f "$d"; done
       die "$tool $want is required, found: $found. Could not install ${m##*/} into $TOOLS_DIR. Nothing was installed."
     fi
@@ -177,7 +199,7 @@ else
   chmod 0755 "$tmp/download"
   have="$(version_of "$tmp/download")"
   [ "$have" = "$want" ] || die "$tool $want is required, found: $found. $url reports '${have:-unknown version}', expected $want. Nothing was installed."
-  install -m 0755 "$tmp/download" "$local_bin"
+  place "$tmp/download" "$local_bin" || die "$tool $want is required, found: $found. Could not install $tool into $TOOLS_DIR. Nothing was installed."
 fi
 
 echo "==> $tool $want installed at $local_bin (sha256 verified)" >&2

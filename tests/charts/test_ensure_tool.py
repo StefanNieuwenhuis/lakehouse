@@ -17,6 +17,10 @@ Test names map to the acceptance criteria of #50:
 Review follow-ups on PR #63:
 - a `companions` variable in the environment does not change what is installed;
 - the age install is all-or-nothing: age is never left without age-keygen.
+
+Parallel make (#82): two first-time fetches of the same tools at once both
+succeed and leave only complete binaries, and a binary is renamed into place
+(a hard link to the old file keeps the old content), never rewritten in place.
 """
 
 import hashlib
@@ -68,6 +72,16 @@ while [ $# -gt 1 ]; do
   shift
 done
 echo "$1" >> "$CURL_LOG"
+# With CURL_BARRIER set, wait until CURL_BARRIER_N curls are downloading at
+# once, so concurrent runs reach the install step together.
+if [ -n "${CURL_BARRIER:-}" ]; then
+  mkdir "$CURL_BARRIER/$$"
+  i=0
+  while [ "$(ls "$CURL_BARRIER" | wc -l)" -lt "$CURL_BARRIER_N" ]; do
+    i=$((i+1)); [ $i -le 200 ] || { echo "curl stub: barrier timeout" >&2; exit 1; }
+    sleep 0.05
+  done
+fi
 cp "$FAKE_DOWNLOAD_DIR/${1##*/}" "$out"
 """
 
@@ -141,6 +155,20 @@ def sandbox(tmp_path):
             *pins,
         ]
         return subprocess.run(cmd, env=e, capture_output=True, text=True, check=False)
+
+    def command(*targets, pins=()):
+        return [
+            MAKE,
+            "-C",
+            str(REPO_ROOT),
+            "--no-print-directory",
+            *targets,
+            f"TOOLS_DIR={tools_dir}",
+            *pins,
+        ]
+
+    run.env = env
+    run.command = command
 
     def fake_pins():
         """Command-line pins matching the fake releases, so the checksum passes."""
@@ -268,3 +296,81 @@ def test_age_keygen_install_failure_removes_age(sandbox):
     ) in res.stderr
     assert installed() == ["age-keygen"]
     assert not (tools_dir / "age").exists()
+
+
+def test_concurrent_first_time_fetches_do_not_race(sandbox, tmp_path):
+    # Two runs start with an empty TOOLS_DIR and fetch sops (a bare binary)
+    # and age (a tarball) at the same time; the curl stub holds both until
+    # both are downloading. Both must pass and leave only complete binaries.
+    run, fake_pins, downloads_logged, installed, tools_dir = sandbox
+    barrier = tmp_path / "barrier"
+    barrier.mkdir()
+    env = dict(run.env, CURL_BARRIER=str(barrier), CURL_BARRIER_N="2")
+    cmd = run.command("check-sops", "check-age", pins=fake_pins())
+    procs = [
+        subprocess.Popen(
+            cmd, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True
+        )
+        for _ in range(2)
+    ]
+    outs = [p.communicate(timeout=60) for p in procs]
+    for p, (out, err) in zip(procs, outs, strict=True):
+        assert p.returncode == 0, out + err
+    assert downloads_logged().count(SOPS_URL) == 2
+    assert installed() == ["age", "age-keygen", "sops"]
+    for tool, want in (
+        ("sops", SOPS_WANT),
+        ("age", AGE_WANT),
+        ("age-keygen", AGE_WANT),
+    ):
+        res = subprocess.run(
+            [str(tools_dir / tool)], capture_output=True, text=True, check=True
+        )
+        assert want in res.stdout
+
+
+# Copy shims for test_binary_appears_only_complete: whenever cp or install
+# writes into TOOLS_DIR, write the first 10 bytes of the source to the
+# destination and pause, then run the real tool. An in-place install is thus
+# visible half-written; a rename into place is not.
+SLOW_COPY_SHIM = """#!/bin/sh
+src=""; dest=""
+for a; do src="$dest"; dest="$a"; done
+case "$dest" in
+  "$SLOW_DIR"/*) [ ! -f "$src" ] || { head -c 10 "$src" > "$dest"; sleep 0.5; } ;;
+esac
+PATH=/usr/bin:/bin exec "${0##*/}" "$@"
+"""
+
+
+def test_binary_appears_only_complete(sandbox, tmp_path):
+    # Another run (make -j, #82) may execute TOOLS_DIR/sops while this run
+    # installs it. Poll the path during the install: whenever it exists it
+    # holds the complete binary, because it is renamed into place.
+    run, fake_pins, _, installed, tools_dir = sandbox
+    shims = tmp_path / "shims"
+    shims.mkdir()
+    for name in ("cp", "install"):
+        (shims / name).write_text(SLOW_COPY_SHIM)
+        (shims / name).chmod(0o755)
+    env = dict(run.env, SLOW_DIR=str(tools_dir))
+    env["PATH"] = f"{shims}:{env['PATH']}"
+    want = script(f"sops {SOPS_WANT}")
+    proc = subprocess.Popen(
+        run.command("check-sops", pins=fake_pins()),
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    seen = set()
+    while proc.poll() is None:
+        try:
+            seen.add((tools_dir / "sops").read_bytes())
+        except FileNotFoundError:
+            pass
+    out, err = proc.communicate()
+    assert proc.returncode == 0, out + err
+    seen.add((tools_dir / "sops").read_bytes())
+    assert seen == {want}, f"saw partial content: {seen}"
+    assert installed() == ["sops"]
