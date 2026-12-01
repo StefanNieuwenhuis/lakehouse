@@ -6,8 +6,10 @@ map to the acceptance criteria: concurrent acquires serialise, stale takeover,
 re-entrant nesting, release on failure, and deploy/undeploy take the lock.
 """
 
+import contextlib
 import os
 import shutil
+import signal
 import subprocess
 import time
 from pathlib import Path
@@ -170,11 +172,17 @@ def test_two_concurrent_acquires_serialise(lock_env, tmp_path):
 
 
 def test_timeout_fails_and_names_the_holder(lock_env, tmp_path):
+    # The holder sleeps far longer than any run of this test, so it still holds
+    # the lock when the waiter gives up: the result does not depend on how long
+    # bash takes to start. The test ends the hold itself. bash runs the TERM
+    # trap only after the foreground command ends, so TERM goes to the holder's
+    # whole process group (its own session), which stops the sleep at once.
     holder = subprocess.Popen(
-        [BASH, str(LOCK_SH), "with", "holder-target", "--", "sleep", "5"],
+        [BASH, str(LOCK_SH), "with", "holder-target", "--", "sleep", "60"],
         env=lock_env,
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
+        start_new_session=True,
     )
     try:
         wait_for(lambda: (lock_dir(lock_env) / "owner").exists())
@@ -186,9 +194,16 @@ def test_timeout_fails_and_names_the_holder(lock_env, tmp_path):
         assert f"pid {owner_pid}" in res.stderr
         assert read_owner(lock_env)["target"] == "holder-target"
     finally:
-        holder.terminate()
+        # The holder may exit between poll() and killpg(); don't let that
+        # ProcessLookupError hide a failing assertion above.
+        if holder.poll() is None:
+            with contextlib.suppress(ProcessLookupError):
+                os.killpg(holder.pid, signal.SIGTERM)
         holder.wait(timeout=10)
-    # Terminated holder released via its TERM trap.
+    # 143 is the TERM trap's exit code: the holder was still holding the lock
+    # when signalled (not a normal exit after its command) and released it
+    # from that trap.
+    assert holder.returncode == 143
     assert not lock_dir(lock_env).exists()
 
 
