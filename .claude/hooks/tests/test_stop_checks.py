@@ -377,6 +377,66 @@ class CacheFailureTest(CacheTestCase):
         self.assertFalse(self.stamp().exists())
 
 
+class CacheStampErrorTest(CacheTestCase):
+    """Stamp I/O errors and a tree that changes during the run (#83, PR #99 review)."""
+
+    def run_in_process(self, module):
+        payload = {"hook_event_name": "Stop", "cwd": str(self.repo)}
+        with mock.patch.dict(os.environ):
+            for name in MAKE_ENV + ("STOP_CHECKS_NO_CACHE",):
+                os.environ.pop(name, None)
+            code, _, err = run_entrypoint(module, payload)
+        return code, err
+
+    def test_stamp_that_cannot_be_removed_still_runs_the_checks(self):
+        # A directory at the stamp path makes os.remove raise an OSError other
+        # than FileNotFoundError. The hook must warn and still run make.
+        self.stamp().mkdir()
+        got, err, ran = self.stop()
+        self.assertEqual(got, PASS, err)
+        self.assertTrue(ran, err)
+        self.assertIn("cannot remove the result-cache stamp", err)
+        self.assertNotIn("did not run", err)
+        # A real failure still blocks, even though the stamp cannot be removed.
+        self.write_makefile(self.repo, lint_ok=False)
+        self.assertRuns(code=CHECKS_FAILED)
+
+    def test_stamp_that_cannot_be_written_lets_a_passing_stop_succeed(self):
+        module = load_hook(HOOK)
+        broken = mock.patch.object(
+            module, "write_stamp", side_effect=OSError("disk full")
+        )
+        with broken:
+            code, err = self.run_in_process(module)
+        self.assertEqual(code, PASS, err)
+        self.assertEqual(self.run_count(), 1)
+        self.assertIn("the checks passed, but the stamp", err)
+        self.assertIn("disk full", err)
+        self.assertNotIn("did not run", err)
+        self.assertFalse(self.stamp().exists())
+
+    def test_tree_changed_during_the_run_writes_no_stamp(self):
+        # `make lint` edits a tracked file, so the pre-run key is stale afterwards.
+        (self.repo / "Makefile").write_text(
+            ".PHONY: lint test\n"
+            f"lint:\n\t@echo lint >> '{self.runs}'; echo changed >> notes.txt\n"
+            f"test:\n\t@echo test >> '{self.runs}'\n"
+        )
+        self.git(self.repo, "commit", "-q", "-am", "lint edits the tree")
+        got, err, ran = self.stop()
+        self.assertEqual(got, PASS, err)
+        self.assertTrue(ran, err)
+        self.assertIn("the tree changed during the run; no stamp written", err)
+        self.assertFalse(self.stamp().exists())
+        # The next stop runs the full checks again instead of trusting a stale key.
+        self.assertRuns()
+
+    def test_unchanged_tree_after_the_run_writes_the_stamp(self):
+        # The post-run key check must not stop a normal pass from being cached.
+        self.passed_once()
+        self.assertSkips()
+
+
 class CacheNoCacheTest(CacheTestCase):
     """AC: STOP_CHECKS_NO_CACHE=1 forces a full run."""
 

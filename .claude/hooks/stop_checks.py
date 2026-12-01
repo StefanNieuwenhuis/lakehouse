@@ -4,8 +4,9 @@
 Both targets run in one `make` call, in parallel. If either target fails, the hook
 exits 2, so Claude (or the subagent) has to keep working and fix the failure. To
 avoid an endless loop, a second consecutive block (stop_hook_active=true) lets it
-stop, but shows a visible warning so it can't quietly claim the work is done. The checks run in the session's cwd, so a git worktree gets
-checked rather than the main checkout.
+stop, but shows a visible warning so it can't quietly claim the work is done.
+The checks run in the session's cwd, so a git worktree gets checked rather than
+the main checkout.
 
 This hook fails open, loudly: an internal error (malformed input, a crash, `make`
 missing) prints a warning naming the hook on stderr and exits 1, which does not
@@ -22,7 +23,10 @@ a SHA-256 over HEAD, `git status --porcelain`, the staged and the unstaged diff
 of untracked files that are not ignored. If the next stop computes the same key,
 the hook skips `make` and says so on stderr. On a mismatch, or if the key cannot
 be computed, it runs the full checks. Every run removes the stamp before `make`
-starts, so a failed, timed-out or crashed run leaves no stamp.
+starts, so a failed, timed-out or crashed run leaves no stamp. If the stamp
+cannot be removed, the hook warns and still runs the checks. After a pass it
+computes the key again and writes the stamp only if the key did not change during
+the run. A stamp that cannot be written gives a warning; the checks still passed.
 `STOP_CHECKS_NO_CACHE=1` forces a full run. Ignored files, tools outside the repo
 and the environment are not in the key; CI runs the full checks on every PR and
 never uses this cache.
@@ -155,10 +159,16 @@ def read_stamp(path):
 
 
 def remove_stamp(path):
+    """Remove the stamp. Return True if it is gone, False (with a warning) if not."""
     try:
         os.remove(path)
     except FileNotFoundError:
         pass
+    except OSError as exc:
+        # Never let this stop the checks: warn, and run them anyway.
+        warn(f"cannot remove the result-cache stamp {path} ({exc})")
+        return False
+    return True
 
 
 def write_stamp(path, key):
@@ -175,6 +185,27 @@ def write_stamp(path, key):
 
 def cache_disabled():
     return os.environ.get(NO_CACHE_ENV, "") not in ("", "0")
+
+
+def save_stamp(root, path, key):
+    """After a pass: stamp `key` only if the tree still has it, and never fail."""
+    try:
+        after = tree_key(root)
+    except GIT_ERRORS as exc:
+        warn(f"the checks passed; cannot recompute the key ({exc}), so no stamp")
+        return
+    if after != key:
+        # Files changed while make ran: the pass may not cover the current tree.
+        print(
+            f"{HOOK}: the checks passed, but the tree changed during the run; "
+            "no stamp written, so the next stop runs the full checks.",
+            file=sys.stderr,
+        )
+        return
+    try:
+        write_stamp(path, key)
+    except OSError as exc:
+        warn(f"the checks passed, but the stamp {path} could not be written ({exc})")
 
 
 def cache_state(root):
@@ -226,7 +257,7 @@ def main():
     report = run_checks(root)
     if report is None:
         if path and key:
-            write_stamp(path, key)
+            save_stamp(root, path, key)
         return 0
 
     if data.get("stop_hook_active"):
