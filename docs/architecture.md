@@ -2,7 +2,7 @@
 
 This document describes the target architecture of the local lakehouse, its components, how they connect, and the delivery phases with their gates. The decisions behind it are in [`docs/adr/`](adr/).
 
-Last updated: 2026-11-30 (Phase 1 planning, amended after the PR #14 review, after spike #3, for the naming conventions in ADR-0007, for the Phase 1 follow-up issues in the waves table (#61), for the bootstrap hardening follow-ups #66 and #67, and for the fast local checks in ADR-0008, wave 7).
+Last updated: 2026-12-01 (Phase 1 planning, amended after the PR #14 review, after spike #3, for the naming conventions in ADR-0007, for the Phase 1 follow-up issues in the waves table (#61), for the bootstrap hardening follow-ups #66 and #67, for the fast local checks in ADR-0008, wave 7, and for the wave 8 tool-guard issues #87, #88 and #89 in ADR-0009).
 
 ## Overview
 
@@ -167,6 +167,9 @@ The top-level `Makefile` only includes one file per area (ADR-0006):
 - `minikube delete` is allowed only for profile `spike`;
 - the secret-leak rules from ADR-0005 apply;
 - data versus commands (issue 52, target state): the guard treats only a single-line quoted value of `-m` on `git commit`, and of `--title` or `--body` on `gh issue|pr create|comment|edit`, as message data. Heredocs are always inspected as commands, and long text goes through a file with `-F <file>` or `--body-file <file>`. Any parse the guard cannot match exactly to bash blocks (fail closed);
+- a bare `git push` is blocked when the branch it pushes is `main`. Planned (#88): the branch is read in the directory the push really runs in, taking a preceding `cd`/`pushd` and `git -C` into account, and an unresolvable directory blocks;
+- an argument with an invalid bracket range must not crash the guard on Python 3.9 (planned, #87);
+- per-agent Bash limits (ADR-0009, Proposed; planned, #89): keyed on the hook input's `agent_type`, with the policy in `.claude/hooks/agent_policy.json`. The orchestrator and reviewer get an allowlist, checked for every command of a chained line and of nested shells. The data-engineer gets deny rules for cluster writes and an allowlist of `make` targets (the `lint`, `test`, `lint-*`, `test-*` sub-targets and `helm-template`), with no `VAR=value` argument and no option other than `-j`/`--jobs`, `-k`, `-s` and `--output-sync`. Other agents and the main session keep the rules above. A missing or malformed policy blocks subagent Bash calls (fail closed). The guard names `make` and `gmake` alike, skips leading global options for every governed tool (but never one that can change which program runs: `git -c`, `--config-env` and `--exec-path` are blocked for the orchestrator and reviewer, as are `--upload-pack`, `--receive-pack`, `--ext-diff` and `--textconv`), checks every `make` argument on the line, and blocks a command whose verb or target it can't work out;
 - every rule has unit tests in `.claude/hooks/tests/`, run by `make test`.
 
 ## Ownership and review of process files
@@ -202,6 +205,7 @@ At most **three agents** work at the same time. A wave starts when the issues it
 | 5 | 11 bootstrap, then 12's gate run and PR; 51 reset release values on deploy; 58 image digest pin check; 59 deploy straight after undeploy (minikube hostPath); 60 `UNDEPLOY_TEST_PODS` loop test; 66 bootstrap hardening (jq, escaped keys, credential sync); 67 `bootstrap.sh` unit tests | 58 needs 10 and 53. 59 and 60 need 47. 66 needs 11. 67 needs 66 |
 | 6 | 17 NetworkPolicies | Needs 11 and 12. The gate runs again with policies on |
 | 7 | Fast local checks (ADR-0008, planned in 86), in order: 81 parallel pytest with `pytest-xdist`; 82 parallel `make lint` and `make test` with GNU make 4; 83 Stop-hook result cache (`needs-human-read`, ships alone) | No cluster dependencies, runs alongside wave 6. 81 needs 86 (ADR-0008) merged. 82 needs 81. 83 needs 82, 52, and `test` and `hook-test` as required checks on `main` (set by the user) |
+| 8 | Stricter tool guards, all test-engineer, each its own `needs-human-read` PR under `.claude/hooks/`: 87 bracket-range crash on Python 3.9; 88 `git push` checked in the directory it runs in; 89 per-agent Bash allowlists (ADR-0009) | Order 87, 88, 89, to avoid conflicts in `block_destructive.py`. 89 needs ADR-0009 merged |
 
 ## Phases and gates
 
