@@ -21,18 +21,28 @@ HOOKS_DIR = Path(__file__).resolve().parent.parent
 MAKE_ENV = ("MAKEFLAGS", "MFLAGS", "MAKELEVEL", "MAKEOVERRIDES")
 
 
-def hook_env(path=None):
-    env = {k: v for k, v in os.environ.items() if k not in MAKE_ENV}
-    env.pop("CLAUDE_PROJECT_DIR", None)
+# Settings a hook under test reads from the environment. Strip them so the
+# tests do not depend on the caller's shell; a test sets them through `env`.
+HOOK_SETTINGS_ENV = ("CLAUDE_PROJECT_DIR", "STOP_CHECKS_NO_CACHE")
+
+
+def hook_env(path=None, env=None):
+    clean = {
+        k: v
+        for k, v in os.environ.items()
+        if k not in MAKE_ENV and k not in HOOK_SETTINGS_ENV
+    }
     if path is not None:
-        env["PATH"] = path
-    return env
+        clean["PATH"] = path
+    clean.update(env or {})
+    return clean
 
 
-def run_hook(hook, stdin, path=None):
+def run_hook(hook, stdin, path=None, env=None):
     """Run a hook as Claude Code does: stdin JSON in, exit code and stderr out.
 
     `stdin` is a dict (sent as JSON) or a str (sent as is, to test bad input).
+    `env` adds variables to the cleaned environment.
     """
     if not isinstance(stdin, str):
         stdin = json.dumps(stdin)
@@ -42,7 +52,7 @@ def run_hook(hook, stdin, path=None):
         capture_output=True,
         text=True,
         timeout=120,
-        env=hook_env(path),
+        env=hook_env(path, env),
         check=False,
     )
 
