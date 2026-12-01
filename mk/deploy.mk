@@ -9,7 +9,11 @@
 #              waits until no released volume of that release's namespace
 #              is left (#59). Before each release's dependency build, the HTTP
 #              chart repositories its Chart.yaml names are registered
-#              (scripts/helm-repos.sh).
+#              (scripts/helm-repos.sh). Each upgrade passes --reset-values
+#              (#51): release values come only from the chart's values.yaml,
+#              never from an earlier manual `helm upgrade --set` or
+#              `--reuse-values`, so a manual override does not survive
+#              `make deploy`.
 #   undeploy   take the cluster lock, then `helm uninstall -n lh-<ns>` every
 #              release in DEPLOY_RELEASES in reverse order, deleting the
 #              release's UNDEPLOY_TEST_PODS right after it. After a
@@ -222,7 +226,7 @@ deploy-locked: no-rotate
 	  done; \
 	  if [ -f "charts/$$rel/Chart.yaml" ]; then HELM="$(HELM)" scripts/helm-repos.sh "charts/$$rel"; fi; \
 	  $(HELM) dependency build --skip-refresh "charts/$$rel"; \
-	  $(HELM) upgrade --install "$$rel" "charts/$$rel" -n "lh-$$ns" --wait --timeout 10m; \
+	  $(HELM) upgrade --install "$$rel" "charts/$$rel" -n "lh-$$ns" --reset-values --wait --timeout 10m; \
 	  for w in $(DEPLOY_READY); do \
 	    if [ "$${w%%=*}" = "$$rel" ]; then \
 	      echo "==> deploy: waiting for $${w#*=} Ready in lh-$$ns"; \

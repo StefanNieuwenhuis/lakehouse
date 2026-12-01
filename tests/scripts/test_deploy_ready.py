@@ -79,7 +79,7 @@ def calls(log):
 def install(rel, ns):
     return [
         f"helm dependency build --skip-refresh charts/{rel}",
-        f"helm upgrade --install {rel} charts/{rel} -n lh-{ns} --wait --timeout 10m",
+        f"helm upgrade --install {rel} charts/{rel} -n lh-{ns} --reset-values --wait --timeout 10m",
     ]
 
 

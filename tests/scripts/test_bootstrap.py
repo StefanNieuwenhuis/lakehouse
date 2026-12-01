@@ -146,7 +146,7 @@ def test_deploy_runs_bootstrap_last_and_reuses_its_lock(boot_env):
     log_calls = calls(log)
     assert log_calls[:3] == [
         "helm dependency build --skip-refresh charts/a",
-        "helm upgrade --install a charts/a -n lh-ops --wait --timeout 10m",
+        "helm upgrade --install a charts/a -n lh-ops --reset-values --wait --timeout 10m",
         UPGRADE,
     ]
     assert log_calls[-1] == LOGS_CALL

@@ -375,7 +375,7 @@ def test_deploy_takes_the_lock_and_nested_targets_reuse_it(make_env):
         for r, ns in (("a", "ops"), ("b", "storage"), ("c", "catalog"))
         for call in (
             f"dependency build --skip-refresh charts/{r}",
-            f"upgrade --install {r} charts/{r} -n lh-{ns} --wait --timeout 10m",
+            f"upgrade --install {r} charts/{r} -n lh-{ns} --reset-values --wait --timeout 10m",
         )
     ]
     assert not lock_dir(env).exists()
