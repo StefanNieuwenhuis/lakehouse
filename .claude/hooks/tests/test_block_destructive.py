@@ -312,6 +312,48 @@ class EmptyQuotedWordTest(GuardTestCase):
         self.assertAllowed("git commit --allow-empty-message -m '' && git log -1")
 
 
+class ProcessSubstitutionTest(GuardTestCase):
+    """Issue #113: <(...) and >(...) are a word of the command they appear in."""
+
+    def test_ac1_rm_rf_input_process_substitution_root_blocked(self):
+        # Before #113, `<(` split the line, so this was checked as `rm -rf`,
+        # `true` and `/`, and allowed.
+        self.assertBlocked("rm -rf <(true) /")
+        self.assertBlockedEverywhere("rm -rf <(true) /")
+
+    def test_ac1_rm_rf_output_process_substitution_root_blocked(self):
+        self.assertBlocked("rm -rf >(true) /")
+        self.assertBlockedEverywhere("rm -rf >(true) /")
+
+    def test_ac2_helm_uninstall_args_after_substitution_stay_in_command(self):
+        self.assertBlocked("helm uninstall <(true) x")
+        self.assertBlocked("helm uninstall >(true) x")
+        self.assertBlocked("helm uninstall <(true) x -n default")
+        # The -n after the substitution belongs to the same uninstall.
+        self.assertAllowed("helm uninstall <(true) x -n lh-storage")
+
+    def test_ac3_command_inside_substitution_is_checked(self):
+        self.assertBlocked("cat <(kubectl delete ns lh-storage)")
+        self.assertBlocked("tee >(kubectl delete ns lh-storage)")
+        self.assertBlocked("cat <(echo ok; helm uninstall x)")
+        self.assertBlocked("cat <(cat <(kubectl delete ns lh-storage))")
+        self.assertBlocked("cat <(echo $(kubectl delete ns lh-storage))")
+        self.assertAllowed("cat <(echo ok)")
+        self.assertAllowed("diff <(ls) <(ls -a)")
+
+    def test_ac4_unbalanced_process_substitution_blocked(self):
+        self.assertBlocked("cat <(ls")
+        self.assertBlocked("cat >(ls")
+        self.assertBlocked("rm -rf <(true /")
+        # The quoted ) does not close the substitution.
+        self.assertBlocked("cat <(echo ')'")
+
+    def test_quoted_process_substitution_is_literal_text(self):
+        # Inside quotes <( is text, not a substitution, so it is not run.
+        self.assertAllowed("echo '<(kubectl delete ns lh-storage)'")
+        self.assertAllowed('echo "<(ls"')
+
+
 class ExistingRulesTest(GuardTestCase):
     """Regression: the rules that predate issue #13 still hold."""
 
