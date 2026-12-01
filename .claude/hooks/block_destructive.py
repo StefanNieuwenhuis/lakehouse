@@ -129,6 +129,8 @@ RESERVED_WORDS = {
     "until", "for", "select", "case", "esac", "function", "coproc",
 }  # fmt: skip
 KEYWORD = "<keyword>"  # pseudo-operator: a reserved word started a command
+PSUB = "<psub>"  # pseudo-operator: a process substitution, run concurrently
+DIRTY = "<dirty>"  # pseudo-operator: an assignment that may move a later cd or push
 OPERATORS = re.compile(r"&&|\|\||;;&|;;|;&|\|&|[;&|\n()]")
 PIPES = {"|", "|&"}
 CD_FLAGS = re.compile(r"-[LPeqs@]+")
@@ -149,13 +151,37 @@ SHELL_REDEFINERS = {
 # Any other command (ln -sfn, mv, a script, ...) taints every later cd in the line.
 SAFE_BEFORE_CD = DIR_CHANGERS | {
     "true", "false", ":", "echo", "printf", "pwd", "ls", "test", "[", "cat",
-    "git", "gh", "command", "time", "builtin",
-}  # fmt: skip
-# git subcommands that cannot repoint a directory (no worktree, no aliases).
+    "git", "gh", "command", "time", "builtin", "eval",
+} | SHELLS  # fmt: skip
+# eval and sh -c are safe only when their script is: see taints_cd.
+# git subcommands that cannot repoint a directory or change the branch a later
+# push sees. Never switch, checkout, symbolic-ref, update-ref, worktree, branch,
+# stash (stash branch), reset, config, remote, pull or anything unlisted.
 SAFE_GIT_BEFORE_CD = {
-    "status", "log", "diff", "show", "rev-parse", "branch", "fetch", "add",
-    "commit", "push", "pull", "remote", "stash",
+    "status", "log", "diff", "show", "rev-parse", "fetch", "add", "commit", "push",
 }  # fmt: skip
+# `git rebase <upstream>` keeps the branch; `rebase <upstream> <branch>` checks out
+# <branch> first, and --abort/--quit may return to another one. Only this form,
+# with these flags and one positional, is safe.
+SAFE_REBASE_FLAGS = {
+    "-q", "--quiet", "-v", "--verbose", "--autostash", "--no-autostash",
+    "-r", "--rebase-merges", "--update-refs", "--no-update-refs",
+}  # fmt: skip
+# gh calls that cannot check out or switch a local branch (not pr checkout, not
+# pr merge, which may switch to the default branch, not repo, alias, api, ...).
+SAFE_GH_BEFORE_CD = {("label", None), ("search", None)} | {
+    (group, verb)
+    for group in ("issue", "pr")
+    for verb in (
+        "view", "list", "create", "comment", "edit", "status", "checks", "diff",
+        "ready", "review", "close", "reopen",
+    )
+}  # fmt: skip
+# Global git options a bare push may carry. Any other (-c, --exec-path, --bare,
+# --git-dir, --namespace, ...) may change what the push does, so it is blocked.
+SAFE_PUSH_GLOBAL_FLAGS = {"-C", "--no-pager", "-P", "--no-optional-locks"}
+# Redirection targets that are not files.
+NON_FILE_TARGETS = {"/dev/null", "/dev/stdout", "/dev/stderr", "/dev/tty"}
 # Assignments that change where a later cd goes: `~`, CDPATH and zsh's cdpath.
 CD_ENV = {"HOME", "CDPATH", "cdpath", "PWD", "OLDPWD"}
 # zsh: `name[key]=value`, for example `functions[cd]=true`.
@@ -274,8 +300,8 @@ def substitution_end(command, start):
     block("an executable substitution cannot be inspected.")
 
 
-def check_substitutions(command, ctx, depth, dirs=None, track=True, tainted=False):
-    """Inspect executable substitutions without interpreting single-quoted text."""
+def substitution_bodies(command):
+    """Yield the text of each executable substitution, outside single quotes."""
     quote, i = None, 0
     while i < len(command):
         ch = command[i]
@@ -289,13 +315,21 @@ def check_substitutions(command, ctx, depth, dirs=None, track=True, tainted=Fals
         elif quote != "'":
             if command.startswith("$(", i):
                 end = substitution_end(command, i + 2)
-                check_line(command[i + 2 : end], ctx, depth + 1, dirs, track, tainted)
+                yield command[i + 2 : end]
                 i = end
             elif ch == "`":
                 end = backtick_end(command, i + 1)
-                check_line(command[i + 1 : end], ctx, depth + 1, dirs, track, tainted)
+                yield command[i + 1 : end]
                 i = end
         i += 1
+
+
+def check_substitutions(
+    command, ctx, depth, dirs=None, track=True, tainted=False, dirty=False
+):
+    """Inspect executable substitutions without interpreting single-quoted text."""
+    for body in substitution_bodies(command):
+        check_line(body, ctx, depth + 1, dirs, track, tainted, dirty)
 
 
 def env_chdir(flag, nxt):
@@ -311,9 +345,11 @@ def env_chdir(flag, nxt):
 
 class Cmd(list):
     """A simple command's words; `in_shell` is False when a wrapper runs it in a
-    child process (env, sudo, nohup, exec, or a wrapper called by path)."""
+    child process (env, sudo, nohup, exec, or a wrapper called by path), and
+    `git_env` is True when it runs with a GIT_* assignment (GIT_DIR=... git push)."""
 
     in_shell = True
+    git_env = False
 
 
 def in_this_shell(c):
@@ -328,9 +364,10 @@ def unwrap_command(command):
     `git -C <dir> ...` (issue #88). The result is a Cmd, whose `in_shell` records
     whether a wrapper moved the command into a child process.
     """
-    c, chdirs, child = command, [], False
+    c, chdirs, child, git_env = command, [], False, False
     while c:
         if ENV_ASSIGNMENT.match(c[0]):
+            git_env = git_env or c[0].startswith("GIT_")
             c = c[1:]
             continue
         wrapper = os.path.basename(c[0])
@@ -366,6 +403,7 @@ def unwrap_command(command):
         c = c[:1] + [w for d in chdirs for w in ("-C", d)] + c[1:]
     c = Cmd(c)
     c.in_shell = not child
+    c.git_env = git_env
     return c
 
 
@@ -383,7 +421,10 @@ def assigns_cd_env(c):
 
 
 def taints_cd(c):
-    """True when command c may make a later cd in the line go somewhere else."""
+    """True when command c may make a later cd in the line go somewhere else, or
+    change the branch a later bare push in the line runs on (issue #88)."""
+    if writes_file(c):
+        return True
     prog = os.path.basename(c[0])
     if prog in SHELL_REDEFINERS or prog not in SAFE_BEFORE_CD or "/" in c[0]:
         return True
@@ -391,11 +432,73 @@ def taints_cd(c):
         return True
     if prog in ("command", "time", "builtin"):
         return len(c) > 1 and taints_cd(Cmd(c[1:]))
+    if prog == "eval":  # taints only when the script it runs does
+        return line_taints(" ".join(c[1:]))
+    if prog in SHELLS:  # sh -c '<script>': the same; a script file always taints
+        i = shell_script_index(c[1:])
+        return i is None or line_taints(c[1:][i])
     if prog == "git":
-        return git_subcommand(c[1:]) not in SAFE_GIT_BEFORE_CD or any(
-            a == "-c" or a.startswith("--config-env") for a in c[1:]
-        )
+        args = c[1:]
+        sub = git_subcommand(args)
+        if any(a == "-c" or a.startswith("--config-env") for a in args):
+            return True
+        if sub == "rebase":
+            return not safe_rebase(args)
+        return sub not in SAFE_GIT_BEFORE_CD
+    if prog == "gh":
+        group, verb = gh_subcommand(c[1:])
+        return (group, None) not in SAFE_GH_BEFORE_CD and (
+            group,
+            verb,
+        ) not in SAFE_GH_BEFORE_CD
+    if prog == "printf":  # printf -v NAME sets a variable, such as HOME
+        return any(a == "-v" or a.startswith("-v") for a in c[1:])
     return False
+
+
+def safe_rebase(args):
+    """True for `git rebase [safe flags] <upstream>`, which keeps the branch."""
+    rest = args[args.index("rebase") + 1 :]
+    words = [a for a in rest if not a.startswith("-")]
+    return len(words) == 1 and all(
+        a in SAFE_REBASE_FLAGS for a in rest if a.startswith("-")
+    )
+
+
+def writes_file(c):
+    """True when command c redirects output into a file (not /dev/null, not an
+    fd), which may repoint a later cd or change a branch (.git/HEAD)."""
+    for n, a in enumerate(c):
+        if ">" not in a or not re.fullmatch(r"[0-9&]*[<>]+[&|]?", a):
+            continue
+        target = c[n + 1] if n + 1 < len(c) else ""
+        if a.endswith("&") and (target.isdigit() or target == "-"):
+            continue
+        if target not in NON_FILE_TARGETS:
+            return True
+    return False
+
+
+def deferred_scripts(prog, args):
+    """Return the scripts a trap or alias command stores to run later."""
+    if prog == "trap":
+        words = [a for a in args if a != "--"]
+        if words and not words[0].startswith("-") and len(words) > 1:
+            return [words[0]]
+        return []
+    if prog == "alias":
+        return [a.split("=", 1)[1] for a in args if "=" in a and a[0] != "-"]
+    return []
+
+
+def line_taints(text, depth=0):
+    """True when a line, or a substitution in it, runs a command that taints."""
+    if depth > MAX_DEPTH:
+        return True
+    items = split_commands(text)
+    if DIRTY in items or any(isinstance(c, list) and taints_cd(c) for c in items):
+        return True
+    return any(line_taints(b, depth + 1) for b in substitution_bodies(text))
 
 
 def split_commands(command):
@@ -412,20 +515,38 @@ def split_commands(command):
             items.append(KEYWORD)
             c = c[1:]
         if assigns_cd_env(c):
-            items.append(KEYWORD)  # later cds may go elsewhere (issue #88)
+            items.append(DIRTY)  # later cds and pushes may go elsewhere (issue #88)
         unwrapped = unwrap_command(c)
         if unwrapped:
             items.append(unwrapped)
 
+    # Process substitutions <(...) and >(...): their commands are recorded as a
+    # subshell before the command that holds them, which keeps its other words
+    # (`rm -rf <(x) /` stays one rm command). They run concurrently with it.
+    psubs = []
     for tok in tokenize(command):
+        if tok and re.fullmatch(r"[<>]+\(", tok):
+            psubs.append(cur)
+            cur = []
+            items.append("(")
+            items.append(PSUB)
+            continue
         # An empty quoted word ('') is a word, not a separator.
         if tok and set(tok) <= set(SEPARATORS):
-            flush(cur)
-            cur = []
-            items.extend(OPERATORS.findall(tok))
+            for op in OPERATORS.findall(tok):
+                if op == ")" and psubs:
+                    flush(cur)
+                    items.append(")")
+                    cur = psubs.pop() + ["<psub>"]
+                else:
+                    flush(cur)
+                    cur = []
+                    items.append(op)
         else:
             cur.append(tok)
     flush(cur)
+    for outer in reversed(psubs):  # unclosed: keep the outer words checked
+        flush(outer)
     return items
 
 
@@ -821,6 +942,44 @@ def current_branch(cwd):
     ).stdout.strip()
 
 
+PUSH_CONFIG = r"^(push\.default|remote\..*\.push|branch\..*\.merge)$"
+
+
+def push_config_reason(d, branch):
+    """Return why git config may send a bare push in d to main, or None.
+
+    push.default=matching pushes every branch with a remote match, main too; a
+    remote.<name>.push refspec replaces the branch-to-branch default; and with
+    push.default=upstream (or tracking) a branch whose upstream is main pushes
+    to main. The default (simple) refuses an upstream with another name.
+    """
+    proc = subprocess.run(
+        ["git", "-C", d, "config", "--get-regexp", PUSH_CONFIG],
+        capture_output=True,
+        text=True,
+        timeout=5,
+        check=False,
+    )
+    if proc.returncode not in (0, 1):  # 1: no such key
+        raise RuntimeError(f"git config failed in {d}: {proc.stderr.strip()}")
+    config = {}
+    for line in proc.stdout.splitlines():
+        key, _, value = line.partition(" ")
+        config.setdefault(key.lower(), value)
+    mode = config.get("push.default", "simple")
+    if mode == "matching":
+        return "push.default is matching"
+    if any(k.startswith("remote.") and k.endswith(".push") for k in config):
+        return "a remote.<name>.push refspec is configured"
+    merge = config.get(f"branch.{branch}.merge".lower(), "")
+    if mode in ("upstream", "tracking") and merge in (
+        "refs/heads/main",
+        "refs/heads/master",
+    ):
+        return f"push.default is {mode} and the upstream is {merge}"
+    return None
+
+
 def drop_redirections(args):
     """Drop redirections (`>`, `2>`, `>&` and their targets) from a word list."""
     out, skip = [], False
@@ -897,6 +1056,11 @@ def git_push_dirs(args, dirs):
     options = args if i is None else args[:i]
     if flag_values(options, "--git-dir", "--work-tree"):
         return {UNKNOWN}
+    j = 0
+    while j < len(options):  # -c, --exec-path, --bare, ... (issue #88)
+        if options[j] not in SAFE_PUSH_GLOBAL_FLAGS:
+            return {UNKNOWN}
+        j += 2 if options[j] == "-C" else 1
     out = set()
     for d in dirs:
         j = 0
@@ -943,10 +1107,17 @@ def check_git(args, dirs):
             "if/while). Name the remote and branch: `git push origin <branch>`."
         )
     for d in sorted(resolved):
-        if current_branch(d) in {"main", "master"}:
+        branch = current_branch(d)
+        if branch in {"main", "master"}:
             block(
                 "A bare `git push` while on main is not allowed. "
                 "Push a feature branch and open a PR."
+            )
+        reason = push_config_reason(d, branch)
+        if reason:
+            block(
+                f"A bare `git push` here may push to main: {reason}. "
+                "Name the remote and branch: `git push origin <branch>`."
             )
 
 
@@ -1082,7 +1253,9 @@ class Flow:
         self.op = None
 
 
-def check_line(command, ctx, depth=0, dirs=None, track=True, tainted=False):
+def check_line(
+    command, ctx, depth=0, dirs=None, track=True, tainted=False, dirty=False
+):
     """Check a command line; return the (success, failure) directory sets after it.
 
     With track=False (message text, which is data), no command in the line moves
@@ -1098,22 +1271,39 @@ def check_line(command, ctx, depth=0, dirs=None, track=True, tainted=False):
     commands = [c for c in items if isinstance(c, list)]
     # A substitution runs somewhere in the line: after a cd, it may run elsewhere.
     movers = DIR_CHANGERS | SOURCERS | {"eval", "builtin"}
-    sub_taint = tainted or any(taints_cd(c) for c in commands) or KEYWORD in items
+    # dirty: a command that may change the branch or repoint a directory ran
+    # before, so a bare push cannot be resolved. A substitution may run before
+    # any command of the line, so one that taints makes the whole line dirty.
+    line_dirty = any(line_taints(b, depth + 1) for b in substitution_bodies(command))
+    dirty = dirty or line_dirty
+    tainted = tainted or line_dirty
+    sub_dirty = dirty or DIRTY in items or any(taints_cd(c) for c in commands)
+    # Commands joined by |, |& or &, or in a process substitution, run at the
+    # same time; in a loop or a function (a shell keyword) a later command can
+    # run before a push. Then one that taints anywhere in the line makes it dirty.
+    reorder = PIPES | {"&", PSUB, KEYWORD}
+    if any(i in reorder for i in items if isinstance(i, str)):
+        dirty = dirty or sub_dirty
+    sub_taint = tainted or sub_dirty or KEYWORD in items
     if any(os.path.basename(c[0]) in movers for c in commands):
         sub_dirs = set(dirs) | {UNKNOWN}
     else:
         sub_dirs = dirs
-    check_substitutions(command, ctx, depth, sub_dirs, track, sub_taint)
+    check_substitutions(command, ctx, depth, sub_dirs, track, sub_taint, sub_dirty)
     flow, stack, compound = Flow(dirs), [], tainted
     for n, item in enumerate(items):
         if isinstance(item, list):
             after = next((i for i in items[n + 1 :] if isinstance(i, str)), None)
             piped = flow.op in PIPES or after in PIPES or after == "&"
             d = flow.start()
-            effect = check_simple(item, ctx, depth, d, piped, compound, track)
+            effect = check_simple(item, ctx, depth, d, piped, compound, track, dirty)
             flow.finish(*effect)
             if taints_cd(item):
-                compound = True
+                compound = dirty = True
+        elif item == PSUB:
+            continue
+        elif item == DIRTY:
+            compound = dirty = True
         elif item == KEYWORD:
             compound = True
         elif item == "(":
@@ -1151,9 +1341,16 @@ def dir_effect(prog, args, d, piped, compound):
     return targets, d
 
 
-def check_simple(c, ctx, depth, dirs=None, piped=False, compound=False, track=True):
-    """Check one simple command run in `dirs`; return its (success, failure) dirs."""
+def check_simple(
+    c, ctx, depth, dirs=None, piped=False, compound=False, track=True, dirty=False
+):
+    """Check one simple command run in `dirs`; return its (success, failure) dirs.
+
+    dirty: an earlier command in the line may have changed the branch or a
+    directory, so a bare push here is checked as unresolvable (issue #88).
+    """
     d = frozenset({ctx.cwd} if dirs is None else dirs)
+    push_dirs = d | {UNKNOWN} if dirty or getattr(c, "git_env", False) else d
     # A cd, eval or source moves this shell only when it is the builtin: a bare
     # name, not behind a child-process wrapper (env cd, sudo cd, /usr/bin/cd).
     in_shell = track and in_this_shell(c)
@@ -1180,7 +1377,7 @@ def check_simple(c, ctx, depth, dirs=None, piped=False, compound=False, track=Tr
     elif prog == "minikube":
         check_minikube(args)
     elif prog == "git":
-        check_git(args, d)
+        check_git(args, push_dirs)
         check_message_args(prog, args, ctx, depth, d)
     elif prog == "gh":
         check_message_args(prog, args, ctx, depth, d)
@@ -1191,8 +1388,12 @@ def check_simple(c, ctx, depth, dirs=None, piped=False, compound=False, track=Tr
     elif prog == "age":
         check_age(args)
     effect = d, d
+    for later in deferred_scripts(prog, args):
+        # Runs later (a trap) or wherever the name is used (an alias): after
+        # anything else in the line, so nothing about its directory is known.
+        check_line(later, ctx, depth + 1, {UNKNOWN}, track, True, True)
     if script is not None:
-        inner = check_line(script, ctx, depth + 1, d, track, compound)
+        inner = check_line(script, ctx, depth + 1, d, track, compound, dirty)
         if prog == "eval" and in_shell:  # eval runs in this shell; its cd lasts
             effect = inner
             if piped or compound:

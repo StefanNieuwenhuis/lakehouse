@@ -68,6 +68,177 @@ class RepoTestCase(unittest.TestCase):
         return self.assertExit(command, cwd, BLOCK)
 
 
+BRANCH_CHANGERS = (
+    "switch --ignore-other-worktrees main",
+    "checkout --ignore-other-worktrees main",
+    "symbolic-ref HEAD refs/heads/main",
+)
+
+
+class BranchChangeTest(RepoTestCase):
+    """Review r3 of PR #102: the guard reads a worktree's branch when the hook
+    runs. A command earlier in the line, or running at the same time, may change
+    that branch before the push runs, so then a bare push is blocked."""
+
+    def test_branch_change_then_push_via_cd_is_blocked(self):
+        for change in BRANCH_CHANGERS:
+            cmd = f"cd {self.wt} && git {change} && git push"
+            with self.subTest(cmd=cmd):
+                self.assertBlockedIn(self.main, cmd)
+
+    def test_branch_change_then_push_via_git_C_is_blocked(self):
+        for change in BRANCH_CHANGERS:
+            cmd = f"git -C {self.wt} {change} && git -C {self.wt} push"
+            with self.subTest(cmd=cmd):
+                self.assertBlockedIn(self.main, cmd)
+
+    def test_branch_change_then_push_via_env_C_is_blocked(self):
+        for change in BRANCH_CHANGERS:
+            cmd = f"env -C {self.wt} git {change} && env -C {self.wt} git push"
+            with self.subTest(cmd=cmd):
+                self.assertBlockedIn(self.main, cmd)
+
+    def test_branch_change_in_the_session_cwd_is_blocked(self):
+        for change in BRANCH_CHANGERS + (
+            "branch -M main",
+            "stash branch main",
+            "rebase origin/x main",
+            "worktree add ../y main",
+            "update-ref HEAD HEAD",
+            "reset --hard main",
+            "config push.default matching",
+            "pull",
+            "some-unknown-subcommand",
+        ):
+            for sep in (" && ", "; ", "\n"):
+                cmd = f"git {change}{sep}git push"
+                with self.subTest(cmd=cmd):
+                    self.assertBlockedIn(self.wt, cmd)
+
+    def test_branch_change_in_a_nested_script_is_blocked(self):
+        for cmd in (
+            "sh -c 'git switch --ignore-other-worktrees main' && git push",
+            "eval 'git switch --ignore-other-worktrees main' && git push",
+            "echo $(git switch --ignore-other-worktrees main) && git push",
+            "gh pr checkout 1 && git push",
+            "echo 'ref: refs/heads/main' > .git; git push",
+        ):
+            with self.subTest(cmd=cmd):
+                self.assertBlockedIn(self.wt, cmd)
+
+    def test_concurrent_branch_change_is_blocked(self):
+        change = "git switch --ignore-other-worktrees main"
+        for cmd in (
+            f"git push & {change}",
+            f"git push | {change}",
+            f"git push |& {change}",
+            f"{change} | git push",
+            f"cat <({change}) | git push",
+            f"({change}) & git push",
+            f"while true; do git push; {change}; done",
+            f"f() {{ git push; }}; {change}; f",
+            f"trap 'git push' EXIT; {change}",
+        ):
+            with self.subTest(cmd=cmd):
+                self.assertBlockedIn(self.wt, cmd)
+
+    def test_push_config_in_the_command_is_blocked(self):
+        for cmd in (
+            "git -c push.default=matching push",
+            f"GIT_DIR={self.main}/.git git push",
+            f"GIT_WORK_TREE={self.main} git push",
+            f"export GIT_DIR={self.main}/.git; git push",
+        ):
+            with self.subTest(cmd=cmd):
+                self.assertBlockedIn(self.wt, cmd)
+
+    def test_safe_commands_before_a_push_are_allowed(self):
+        for cmd in (
+            "git status && git push",
+            "git add -A && git commit -m x && git push",
+            "git fetch && git rebase origin/main && git push",
+            "echo hi; git push",
+            "git push; git switch --ignore-other-worktrees main",
+            "git push | cat",
+            f"cd {self.wt} && git log -1 && git push",
+        ):
+            with self.subTest(cmd=cmd):
+                self.assertAllowedIn(self.wt, cmd)
+        # An explicit refspec is unaffected by any of this.
+        self.assertAllowedIn(
+            self.wt, "git switch --ignore-other-worktrees main; git push origin x"
+        )
+
+
+class PrintfAndProcessSubstitutionTest(RepoTestCase):
+    def test_printf_v_taints_a_later_cd(self):
+        for form in ("printf -v HOME %s {d}", "printf -vHOME %s {d}"):
+            cmd = form.format(d=self.wt) + "; cd ~ && git push"
+            with self.subTest(cmd=cmd):
+                self.assertBlockedIn(self.main, cmd)
+            cmd = form.format(d=self.main) + "; cd ~ && git push"
+            with self.subTest(cmd=cmd):
+                self.assertBlockedIn(self.wt, cmd)
+
+    def test_process_substitution_keeps_the_outer_command_whole(self):
+        # Before: `<(` split the command, so rm saw no `/` and was allowed.
+        self.assertBlockedIn(self.main, "rm -rf <(true) /")
+        self.assertBlockedIn(self.main, "cat <(kubectl get secret x)")
+
+
+class PushConfigTest(unittest.TestCase):
+    """A bare push from a feature branch reaches main through git config."""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.repo = os.path.join(os.path.realpath(self._tmp.name), "r")
+        os.mkdir(self.repo)
+        git("init", "-q", cwd=self.repo)
+        git("checkout", "-q", "-b", "feat/x", cwd=self.repo)
+        git("commit", "-q", "--allow-empty", "-m", "init", cwd=self.repo)
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def exit_code(self, command):
+        return run_hook(
+            HOOK,
+            {
+                "tool_name": "Bash",
+                "tool_input": {"command": command},
+                "cwd": self.repo,
+            },
+        ).returncode
+
+    def test_default_config_is_allowed(self):
+        self.assertEqual(self.exit_code("git push"), ALLOW)
+
+    def test_simple_with_upstream_main_is_allowed(self):
+        # push.default=simple refuses an upstream with another name.
+        git("config", "branch.feat/x.merge", "refs/heads/main", cwd=self.repo)
+        self.assertEqual(self.exit_code("git push"), ALLOW)
+
+    def test_push_config_that_may_reach_main_is_blocked(self):
+        for keys in (
+            [("push.default", "matching")],
+            [("remote.origin.push", "HEAD:main")],
+            [("push.default", "upstream"), ("branch.feat/x.merge", "refs/heads/main")],
+            [
+                ("push.default", "tracking"),
+                ("branch.feat/x.merge", "refs/heads/master"),
+            ],
+        ):
+            with self.subTest(keys=keys):
+                for k, v in keys:
+                    git("config", k, v, cwd=self.repo)
+                try:
+                    self.assertEqual(self.exit_code("git push"), BLOCK)
+                    self.assertEqual(self.exit_code("git push origin feat/x"), ALLOW)
+                finally:
+                    for k, _ in keys:
+                        git("config", "--unset", k, cwd=self.repo)
+
+
 class ReproducerTest(RepoTestCase):
     """AC: the three reproducers from issue #88."""
 
@@ -416,7 +587,9 @@ class ResolverUnitTest(unittest.TestCase):
         a, b = os.path.join(root, "a"), os.path.join(root, "a", "b")
         self.assertEqual(dirs(["push"], {root}), {root})
         self.assertEqual(dirs(["-C", "a", "-C", "b", "push"], {root}), {b})
-        self.assertEqual(dirs(["-c", "x=y", "-C", "a", "push"], {root}), {a})
+        # Round 3 of the PR #102 review: `-c` may set push.default or
+        # branch.<b>.merge, so the push target is unresolvable.
+        self.assertEqual(dirs(["-c", "x=y", "-C", "a", "push"], {root}), {unknown})
         self.assertEqual(dirs(["-C", "", "push"], {a}), {a})
         self.assertEqual(dirs(["-C", "a", "push"], {root, a}), {a, unknown})
         self.assertEqual(dirs(["-C", "b", "push"], {a, unknown}), {b, unknown})
