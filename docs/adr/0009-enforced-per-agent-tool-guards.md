@@ -4,7 +4,7 @@ Date: 2026-12-01
 
 ## Status
 
-Accepted. Approved by the user on 2026-12-01. Implementation: #89 (wave 7). It lands after the two wave 7 hook fixes, #87 (bracket ranges on Python 3.9) and #88 (`git push` directory).
+Accepted. Approved by the user on 2026-12-01. Implementation: #89 (wave 8). It lands last in wave 8, in this order: #87 (bracket ranges on Python 3.9, merged); #111 (ADR-0010 and the explicit push commands in CLAUDE.md and `/implement`); the two guard parser fixes, #112 (empty quoted word) and #113 (process substitution); #114 (the explicit-destination push rule of ADR-0010); then #89. ADR-0010 replaces #88 (`git push` directory), which was closed as not planned.
 
 ## Context
 
