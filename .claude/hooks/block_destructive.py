@@ -153,6 +153,11 @@ GH_DATA_COMMANDS = {
     (group, verb) for group in ("issue", "pr") for verb in ("create", "comment", "edit")
 }
 
+# Process substitution (issue #113): <(...) and >(...) are one word of the
+# command they appear in. Outside quotes each is replaced by this word.
+PROCESS_SUBSTITUTIONS = ("<(", ">(")
+PROCESS_SUBSTITUTION_WORD = "/dev/fd/process-substitution"
+
 
 class Blocked(Exception):
     """Raised by a check when a command must be blocked."""
@@ -226,11 +231,18 @@ def substitution_end(command, start):
 
 
 def check_substitutions(command, ctx, depth):
-    """Inspect executable substitutions without interpreting single-quoted text."""
-    quote, i = None, 0
+    """Inspect executable substitutions without interpreting single-quoted text.
+
+    Return the command with each process substitution, <(...) or >(...),
+    replaced by one placeholder word (issue #113). The command inside is
+    checked here as a nested command; the placeholder keeps the words around it
+    in the outer command, so `rm -rf <(true) /` is still checked as one `rm`.
+    """
+    out, quote, i = [], None, 0
     while i < len(command):
         ch = command[i]
         if ch == "\\" and quote != "'":
+            out.append(command[i : i + 2])
             i += 2
             continue
         if ch == quote:
@@ -241,12 +253,25 @@ def check_substitutions(command, ctx, depth):
             if command.startswith("$(", i):
                 end = substitution_end(command, i + 2)
                 check_line(command[i + 2 : end], ctx, depth + 1)
-                i = end
-            elif ch == "`":
+                out.append(command[i : end + 1])
+                i = end + 1
+                continue
+            if ch == "`":
                 end = backtick_end(command, i + 1)
                 check_line(command[i + 1 : end], ctx, depth + 1)
-                i = end
+                out.append(command[i : end + 1])
+                i = end + 1
+                continue
+            # Inside double quotes <( and >( are literal text.
+            if quote is None and command.startswith(PROCESS_SUBSTITUTIONS, i):
+                end = substitution_end(command, i + 2)
+                check_line(command[i + 2 : end], ctx, depth + 1)
+                out.append(PROCESS_SUBSTITUTION_WORD)
+                i = end + 1
+                continue
+        out.append(ch)
         i += 1
+    return "".join(out)
 
 
 def unwrap_command(command):
@@ -793,7 +818,7 @@ class Context:
 def check_line(command, ctx, depth=0):
     if depth > MAX_DEPTH:
         block("the command nests shells too deeply to check.")
-    check_substitutions(command, ctx, depth)
+    command = check_substitutions(command, ctx, depth)
     for c in split_commands(command):
         check_simple(c, ctx, depth)
 
