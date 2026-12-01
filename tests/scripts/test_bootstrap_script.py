@@ -502,7 +502,7 @@ def test_failed_credential_sync_fails_and_shows_redacted_body(run_bootstrap, cod
     strict=True,
     reason=(
         "redact() replaces the raw key only; a response body that echoes a key "
-        'JSON-escaped (\\" or \\\\) is printed unredacted (bug reported on #67)'
+        'JSON-escaped (\\" or \\\\) is printed unredacted (follow-up #107)'
     ),
 )
 def test_failed_credential_sync_redacts_json_escaped_keys(run_bootstrap):
