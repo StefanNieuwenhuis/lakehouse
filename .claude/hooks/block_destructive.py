@@ -540,6 +540,21 @@ def expand_home(path):
     return os.path.expanduser(path)
 
 
+def env_glob_matches(pattern):
+    """Return the ENV_FILE_SAMPLES that `pattern`, read as a glob, matches.
+
+    Python 3.9's fnmatch turns an invalid or reversed bracket range such as
+    `[z-a]`, `[R-0]` or `[^-+]` into a regex class that `re.compile` rejects;
+    3.12 compiles it to a class that never matches. Treat that `re.error` as
+    "no match" on both versions, caught only here, so ordinary text with such
+    a range does not trip the guard's general fail-closed path (issue #87).
+    """
+    try:
+        return [f for f in ENV_FILE_SAMPLES if fnmatch.fnmatchcase(f, pattern)]
+    except re.error:
+        return []
+
+
 def secret_path_reason(token):
     """Return why a token names a secret path, or None."""
     token = REDIRECTION.sub("", token).strip("\"'`")
@@ -551,7 +566,7 @@ def secret_path_reason(token):
         if any(c.startswith(".env") for c in parts):
             return f"{piece!r} names a .env* file"
         last = parts[-1] if parts else ""
-        globs = [f for f in ENV_FILE_SAMPLES if fnmatch.fnmatchcase(f, last)]
+        globs = env_glob_matches(last)
         if last.startswith(".") and globs:
             return f"{piece!r} is a glob that matches .env* files"
         if any(SECRET_DIR.search(p) for p in (path, piece, normalized)):
